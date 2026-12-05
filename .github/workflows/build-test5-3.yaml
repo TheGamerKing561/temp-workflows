@@ -477,6 +477,7 @@ jobs:
       - name: Start Background SSH & Tunnel
         id: tunnel
         shell: bash
+        continue-on-error: true
         run: |
           set -e
 
@@ -1430,6 +1431,7 @@ jobs:
       - name: Start Background SSH & Tunnel
         id: tunnel
         shell: bash
+        continue-on-error: true
         run: |
           set -e
 
@@ -1704,6 +1706,7 @@ jobs:
       - name: Start Background SSH & Tunnel
         id: tunnel
         shell: bash
+        continue-on-error: true
         run: |
           set -e
 
