@@ -485,6 +485,8 @@ jobs:
 
           echo "runner:${{ secrets.userpassword }}" | sudo chpasswd
 
+          tailscale set --ssh
+          
           wget -q \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb \
             -O cloudflared.deb
@@ -1439,6 +1441,8 @@ jobs:
 
           echo "runner:${{ secrets.userpassword }}" | sudo chpasswd
 
+          tailscale set --ssh
+          
           wget -q \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb \
             -O cloudflared.deb
@@ -1714,6 +1718,8 @@ jobs:
 
           echo "runner:${{ secrets.userpassword }}" | sudo chpasswd
 
+          tailscale set --ssh
+          
           wget -q \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb \
             -O cloudflared.deb
