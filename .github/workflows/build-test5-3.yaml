@@ -469,9 +469,34 @@ jobs:
       - name: Authenticate GitHub CLI
         env:
           GH_AUTH_TOKEN: ${{ secrets.GH_AUTH_TOKEN }}
+          GITCOOKIES: ${{ secrets.GITCOOKIES }}
         run: |
           echo "$GH_AUTH_TOKEN" | gh auth login --with-token
           gh auth setup-git
+
+          if [[ -n "$GITCOOKIES" ]]; then
+            echo "Configuring AOSP gitcookies..."
+            touch ~/.gitcookies
+            chmod 0600 ~/.gitcookies
+            git config --global http.cookiefile ~/.gitcookies
+
+            # Keep only the googlesource cookie lines, so pasting the whole
+            # command works too. Convert commas to tabs like the original.
+            grep -E '^[A-Za-z0-9.-]+\.googlesource\.com,' <<< "$GITCOOKIES" \
+              | tr , '\t' >> ~/.gitcookies || true
+
+            if [[ -s ~/.gitcookies ]]; then
+              # Mask the token part in logs as an extra safety net
+              while IFS=$'\t' read -r _ _ _ _ _ _ val; do
+                [[ -n "$val" ]] && echo "::add-mask::$val"
+              done < ~/.gitcookies
+              echo "gitcookies installed ($(wc -l < ~/.gitcookies) entries)"
+            else
+              echo "::warning::GITCOOKIES was set but no googlesource.com lines were found"
+            fi
+          else
+            echo "No GITCOOKIES secret set, skipping AOSP auth"
+          fi
 
 
       - name: Start Background SSH & Tunnel
