@@ -1,7 +1,9 @@
 name: Build ROM - Test5 3 (direct)
 
-# The handoff id is part of the run title so the parent can find the child run.
-run-name: Build ROM ${{ inputs.device }} ${{ inputs.handoff_id }}
+# Run title: "Build ROM <device> <run id>" for the initial run and
+# "Build ROM <device> <run id of the initial run> #<handoff number>" for the handoff
+# runs (#1, #2, ...). The parent uses the title to find the handoff run it dispatched.
+run-name: "Build ROM ${{ inputs.device }} ${{ inputs.handoff || github.run_id }}"
 
 on:
   workflow_dispatch:
@@ -103,51 +105,17 @@ on:
         default: true
         type: boolean
 
-      role:
-        description: DO NOT TOUCH - Internal workflow role
-        required: false
-        default: main
-        type: choice
-        options:
-          - main
-          - storage
-          - storage2
-
       parent_run_id:
         description: DO NOT TOUCH - Parent workflow run ID
         required: false
         default: ""
         type: string
 
-      parent_tailscale_ip:
-        description: DO NOT TOUCH - Parent runner Tailscale IP
+      handoff:
+        description: 'DO NOT TOUCH - "<run id of the initial run> #<handoff number>" (empty for the initial run, #1 for the first handoff runner, #2 for the second, ...)'
         required: false
         default: ""
         type: string
-
-      old_storage_ip:
-        description: DO NOT TOUCH - Tailscale IP of the previous STORAGE runner
-        required: false
-        default: ""
-        type: string
-
-      old_storage2_ip:
-        description: DO NOT TOUCH - Tailscale IP of the previous STORAGE2 runner
-        required: false
-        default: ""
-        type: string
-
-      handoff_id:
-        description: DO NOT TOUCH - Unique handoff identifier
-        required: false
-        default: ""
-        type: string
-
-      skip_source_sync:
-        description: DO NOT TOUCH - Skip repo init, local manifest download, and repo sync and use the existing workspace from the previous runner
-        required: false
-        default: false
-        type: boolean
 
 env:
   TZ: UTC
@@ -158,16 +126,12 @@ env:
   STORAGE2_SIZE_GB: 125
   # Used by /usr/local/bin/gha-direct.sh and the handoff controller.
   REQUIRE_DIRECT: ${{ inputs.require_direct }}
-  HANDOFF_ID: ${{ inputs.handoff_id }}
+  HANDOFF: ${{ inputs.handoff }}
   PARENT_RUN_ID: ${{ inputs.parent_run_id }}
-  PARENT_TS_IP: ${{ inputs.parent_tailscale_ip }}
-  OLD_STORAGE_IP: ${{ inputs.old_storage_ip }}
-  OLD_STORAGE2_IP: ${{ inputs.old_storage2_ip }}
   USE_STORAGE2: ${{ inputs.use_storage2 }}
 
 jobs:
   main:
-    if: inputs.role == 'main'
     runs-on: ubuntu-24.04
     env:
       JOB_ROLE: main
@@ -181,104 +145,152 @@ jobs:
           echo "Workflow start timestamp: $(cat "$GITHUB_WORKSPACE/workflow_start_timestamp")"
 
 
-      - name: Run cleanup
-        uses: justinthelaw/maximize-github-runner-space@main
-
-
-      - name: Run second cleanup
-        uses: rokibhasansagar/slimhub_actions@main
-
-
-      - name: Swap Space
-        uses: pierotofy/set-swap-space@master
-        if: inputs.role == 'main'
+      # ------------------------------------------------------------------
+      # The direct-connection check comes FIRST (right after the timestamp), before
+      # the long cleanup / dependency steps, so an unlucky runner placement is
+      # detected within minutes. Tailscale, the hostname and the small helper
+      # scripts have to exist before anything can be checked, so they come first.
+      # ------------------------------------------------------------------
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
         with:
-          swap-size-gb: ${{ inputs.SWAP_SIZE }}
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          version: latest
 
 
-      - name: Install ROM build dependencies
-        if: inputs.role == 'main'
+      - name: Get Tailscale IP
+        id: tailscale_ip
+        shell: bash
         run: |
-          sudo apt update
-          sudo apt upgrade -y
-          sudo apt install -y \
-            bc \
-            bison \
-            build-essential \
-            ccache \
-            curl \
-            erofs-utils \
-            flex \
-            g++-multilib \
-            gcc-multilib \
-            git \
-            git-lfs \
-            gnupg \
-            gperf \
-            imagemagick \
-            protobuf-compiler \
-            python3-protobuf \
-            lib32readline-dev \
-            lib32z1-dev \
-            libdw-dev \
-            libelf-dev \
-            libgnutls28-dev \
-            lz4 \
-            libsdl1.2-dev \
-            libssl-dev \
-            libxml2 \
-            libxml2-utils \
-            lzop \
-            pngcrush \
-            schedtool \
-            squashfs-tools \
-            xsltproc \
-            xxd \
-            zip \
-            zlib1g-dev
+          set -e
 
-          wget https://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2_amd64.deb
-          sudo dpkg -i libtinfo5_6.3-2_amd64.deb
-          rm -f libtinfo5_6.3-2_amd64.deb
+          sudo tailscale set --hostname="gha-${{ github.run_id }}-a${{ github.run_attempt }}-${JOB_ROLE}"
 
-          wget https://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libncurses5_6.3-2_amd64.deb
-          sudo dpkg -i libncurses5_6.3-2_amd64.deb
-          rm -f libncurses5_6.3-2_amd64.deb
+          TS_IP=$(tailscale ip -4)
 
-          # Build Python 2.7 from source
-          cd /tmp
-          wget https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tgz
-          tar xzf Python-2.7.18.tgz
-          cd Python-2.7.18
-          
-          ./configure --prefix=/usr/local/python2.7
-          make -j$(nproc)
-          sudo make install
-          
-          # Symlink to python2
-          sudo ln -sf /usr/local/python2.7/bin/python2.7 /usr/bin/python2
-          python2 --version
-          
+          if [[ -z "$TS_IP" ]]; then
+            echo "ERROR: Could not determine Tailscale IPv4."
+            exit 1
+          fi
 
-      - name: Install handoff dependencies
-        if: inputs.role == 'main' || inputs.role == 'storage' || inputs.role == 'storage2'
+          echo "Tailscale IPv4: $TS_IP"
+          echo "ip=$TS_IP" >> "$GITHUB_OUTPUT"
+
+
+      - name: Prepare direct-connection check
+        shell: bash
         run: |
-          sudo apt update
-          sudo apt install -y \
-            nbd-client \
-            nbd-server \
-            openssh-server \
-            gh \
-            rsync \
-            sshpass
+          set -e
+
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq sshpass
 
           sudo tee /usr/local/bin/gha-direct.sh >/dev/null <<'DIRECT_EOF'
           # Helpers for direct-path (non-relay) Tailscale checks and for the
           # parent <-> child handoff handshake.
-          # Uses: REQUIRE_DIRECT HANDOFF_ID PARENT_TS_IP SSHPASS
+          # Uses: REQUIRE_DIRECT HANDOFF PARENT_RUN_ID SSHPASS GITHUB_RUN_ID GITHUB_RUN_ATTEMPT
+
+          # The "handoff" input is "<run id of the initial run> #<handoff number>" and empty
+          # for the initial run. These are derived from it:
+          #   HANDOFF_ORIGIN  run id of the initial run
+          #   HANDOFF_NUMBER  1 for the first handoff runner, 2 for the second, ... (empty = initial run)
+          HANDOFF_ORIGIN="${HANDOFF%% *}"
+          HANDOFF_NUMBER=""
+          if [[ "${HANDOFF:-}" == *"#"* ]]; then
+            HANDOFF_NUMBER="${HANDOFF##*#}"
+          fi
+
+          # Tailscale hostname of a runner of THIS run attempt. The attempt number is part
+          # of the name because re-running a run (gh run rerun) keeps the run id, and the
+          # nodes of the previous attempt may still be listed for a while.
+          ts_host() {
+            echo "gha-${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT:-1}-$1"
+          }
+
+          # Key of this handoff attempt: handoff number + run attempt. It names the marker
+          # files on the parent, so a re-run never sees the markers of an earlier attempt.
+          hk() {
+            echo "${HANDOFF_NUMBER}.a${GITHUB_RUN_ATTEMPT:-1}"
+          }
 
           HS_SSH_OPTS=(-p 22 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
                        -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+
+          # Prints the Tailscale IPv4 of the peer with the given hostname.
+          ts_find_peer() {
+            { tailscale status --json 2>/dev/null |
+                jq -r --arg host "$1" \
+                  '.Peer[]? | select((.HostName == $host) or (((.DNSName // "") | startswith($host + ".")))) | .TailscaleIPs[0] | select(. != null)' |
+                head -n1 | tr -d '[:space:]'; } || true
+          }
+
+          # wait_for_peer HOST [EXCLUDE_IP] [TRIES]  -> prints the IP
+          wait_for_peer() {
+            local host="$1" exclude="${2:-}" tries="${3:-720}" ip="" i
+            for ((i=1; i<=tries; i++)); do
+              ip=$(ts_find_peer "$host")
+              if [[ -n "$ip" && "$ip" != "$exclude" ]]; then
+                echo "$ip"
+                return 0
+              fi
+              echo "Waiting for $host... ($i/$tries)" >&2
+              sleep 5
+            done
+            echo "ERROR: $host did not show up on Tailscale." >&2
+            return 1
+          }
+
+          # Peer ROLE of ANOTHER run (the parent), whatever its run attempt is: the one
+          # with the highest attempt number wins, because nodes of older attempts may
+          # still be listed for a while.
+          ts_find_latest() {
+            { tailscale status --json 2>/dev/null |
+                jq -r --arg run "$1" --arg role "$2" '
+                  [ .Peer[]? | (.HostName // "") as $h
+                    | select($h | test("^gha-" + $run + "-a[0-9]+-" + $role + "$"))
+                    | {a: ($h | capture("-a(?<n>[0-9]+)-").n | tonumber), ip: .TailscaleIPs[0]}
+                  ] | max_by(.a) | .ip // empty' |
+                head -n1 | tr -d '[:space:]'; } || true
+          }
+
+          # wait_for_latest_peer RUN_ID ROLE [TRIES]  -> prints the IP
+          wait_for_latest_peer() {
+            local run="$1" role="$2" tries="${3:-120}" ip="" i
+            for ((i=1; i<=tries; i++)); do
+              ip=$(ts_find_latest "$run" "$role")
+              if [[ -n "$ip" ]]; then
+                echo "$ip"
+                return 0
+              fi
+              echo "Waiting for the $role runner of run $run... ($i/$tries)" >&2
+              sleep 5
+            done
+            echo "ERROR: the $role runner of run $run did not show up on Tailscale." >&2
+            return 1
+          }
+
+          # Handoff runners only: finds the parent runner and the old storage runners from
+          # the parent run id (their hostnames contain it) and exports
+          # PARENT_TS_IP, OLD_STORAGE_IP and OLD_STORAGE2_IP. The result is cached for the
+          # following steps of this job. Does nothing on the initial run.
+          resolve_parent() {
+            [[ -n "${PARENT_RUN_ID:-}" ]] || return 0
+            if [[ -z "${PARENT_TS_IP:-}" && -s /tmp/gha-parent.env ]]; then
+              source /tmp/gha-parent.env
+            fi
+            if [[ -z "${PARENT_TS_IP:-}" ]]; then
+              PARENT_TS_IP=$(wait_for_latest_peer "$PARENT_RUN_ID" main) || return 1
+              OLD_STORAGE_IP=$(wait_for_latest_peer "$PARENT_RUN_ID" storage) || return 1
+              OLD_STORAGE2_IP=""
+              if [[ "${USE_STORAGE2:-false}" == "true" ]]; then
+                OLD_STORAGE2_IP=$(wait_for_latest_peer "$PARENT_RUN_ID" storage2) || return 1
+              fi
+              printf 'PARENT_TS_IP=%s\nOLD_STORAGE_IP=%s\nOLD_STORAGE2_IP=%s\n' \
+                "$PARENT_TS_IP" "$OLD_STORAGE_IP" "$OLD_STORAGE2_IP" > /tmp/gha-parent.env
+            fi
+            export PARENT_TS_IP OLD_STORAGE_IP OLD_STORAGE2_IP
+            echo "Parent run $PARENT_RUN_ID: runner $PARENT_TS_IP, storage ${OLD_STORAGE_IP:-none}, storage2 ${OLD_STORAGE2_IP:-none}"
+          }
 
           # Logs what kind of NAT this runner sits behind (diagnostics only).
           ts_netcheck() {
@@ -318,7 +330,7 @@ jobs:
                 sleep 2
               done
               if [[ -n "${JOB_ROLE:-}" ]]; then
-                sudo tailscale set --hostname="gha-${GITHUB_RUN_ID}-${JOB_ROLE}" >&2 || true
+                sudo tailscale set --hostname="$(ts_host "$JOB_ROLE")" >&2 || true
               fi
               sleep 5
             fi
@@ -363,14 +375,18 @@ jobs:
           }
 
           parent_ssh() {
+            if [[ -z "${PARENT_TS_IP:-}" ]]; then
+              resolve_parent >&2 || return 1
+            fi
             sshpass -e ssh "${HS_SSH_OPTS[@]}" runner@"$PARENT_TS_IP" "$@"
           }
 
           # handoff_signal ROLE ready|fail|taken  -> creates a marker file on the parent
+          # (/tmp/handoff_<number>.a<attempt>.<role>.<state>)
           handoff_signal() {
             local i
             for i in {1..10}; do
-              if parent_ssh "touch /tmp/handoff_${HANDOFF_ID}.$1.$2"; then
+              if parent_ssh "touch /tmp/handoff_$(hk).$1.$2"; then
                 echo "Signalled parent: $1 $2"
                 return 0
               fi
@@ -387,7 +403,7 @@ jobs:
             local timeout="${1:-2700}" start
             start=$(date +%s)
             while (( $(date +%s) - start < timeout )); do
-              if parent_ssh "test -f /tmp/handoff_${HANDOFF_ID}.go" 2>/dev/null; then
+              if parent_ssh "test -f /tmp/handoff_$(hk).go" 2>/dev/null; then
                 echo "GO received from parent."
                 return 0
               fi
@@ -423,8 +439,12 @@ jobs:
               ts_path_info "$bad" >&2
               break
             done
-            if [[ -n "${HANDOFF_ID:-}" ]]; then
+            if [[ -n "${HANDOFF_NUMBER:-}" ]]; then
               handoff_signal "$role" fail || true
+            fi
+            # Optional hook (e.g. cancel the run so it can be re-run right away).
+            if [[ -n "${GATE_FAIL_HOOK:-}" ]]; then
+              "$GATE_FAIL_HOOK" || true
             fi
             exit 1
           }
@@ -432,9 +452,9 @@ jobs:
           # IPs of the NEW storage runners of this run (needs gha-lib.sh).
           # Prints one IP per line: STORAGE first, then STORAGE2 if enabled.
           builder_peers() {
-            wait_for_peer "gha-${GITHUB_RUN_ID}-storage" "${OLD_STORAGE_IP:-}" || return 1
+            wait_for_peer "$(ts_host storage)" || return 1
             if [[ "${USE_STORAGE2:-false}" == "true" ]]; then
-              wait_for_peer "gha-${GITHUB_RUN_ID}-storage2" "${OLD_STORAGE2_IP:-}" || return 1
+              wait_for_peer "$(ts_host storage2)" || return 1
             fi
           }
 
@@ -453,17 +473,28 @@ jobs:
             fi
             gate_or_die main "$PARENT_TS_IP" "${peers[@]}"
           }
+
+          # Initial runner: cancel this run so that it ends within seconds and can be
+          # re-run (Re-run all jobs) right away. A run cannot be re-run while it is
+          # still in progress. The storage runners stop when the run is cancelled.
+          cancel_own_run() {
+            echo "Cancelling this run so that it can be re-run right away." >&2
+            gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true
+          }
+
+          # Initial runner (needs gha-lib.sh): wait for the STORAGE (+ STORAGE2) runners
+          # of this run attempt and verify a direct path to each.
+          first_run_gate() {
+            local peers=() ip
+            ip=$(wait_for_peer "$(ts_host storage)") || exit 1
+            peers+=("$ip")
+            if [[ "${USE_STORAGE2:-false}" == "true" ]]; then
+              ip=$(wait_for_peer "$(ts_host storage2)") || exit 1
+              peers+=("$ip")
+            fi
+            GATE_FAIL_HOOK=cancel_own_run gate_or_die main "${peers[@]}"
+          }
           DIRECT_EOF
-
-
-      - name: Install LVM and merged-volume helpers
-        if: inputs.role == 'main'
-        shell: bash
-        run: |
-          set -e
-
-          sudo apt install -y lvm2 psmisc
-          sudo modprobe dm_mod || true
 
           sudo tee /usr/local/bin/gha-lib.sh >/dev/null <<'HELPER_EOF'
           # Shared helpers for the merged LVM volume. Sourced by workflow steps.
@@ -493,30 +524,6 @@ jobs:
               auto_activation_volume_list = [ ]
           }
           LVM_EOF
-          }
-
-          # Prints the Tailscale IPv4 of the peer with the given hostname.
-          ts_find_peer() {
-            { tailscale status --json 2>/dev/null |
-                jq -r --arg host "$1" \
-                  '.Peer[]? | select((.HostName == $host) or (((.DNSName // "") | startswith($host + ".")))) | .TailscaleIPs[0] | select(. != null)' |
-                head -n1 | tr -d '[:space:]'; } || true
-          }
-
-          # wait_for_peer HOST [EXCLUDE_IP] [TRIES]  -> prints the IP
-          wait_for_peer() {
-            local host="$1" exclude="${2:-}" tries="${3:-720}" ip="" i
-            for ((i=1; i<=tries; i++)); do
-              ip=$(ts_find_peer "$host")
-              if [[ -n "$ip" && "$ip" != "$exclude" ]]; then
-                echo "$ip"
-                return 0
-              fi
-              echo "Waiting for $host... ($i/$tries)" >&2
-              sleep 5
-            done
-            echo "ERROR: $host did not show up on Tailscale." >&2
-            return 1
           }
 
           # nbd_attach IP DEVICE EXPORT [TRIES]
@@ -615,356 +622,6 @@ jobs:
           }
           HELPER_EOF
 
-          source /usr/local/bin/gha-lib.sh
-          configure_lvm
-
-          echo "LVM version:"
-          sudo lvm version || true
-
-
-      - name: Install handoff controller
-        if: inputs.role == 'main'
-        shell: bash
-        run: |
-          set -e
-
-          # Runs in the background on the current MAIN runner while the build
-          # runs. All settings come from environment variables (set by the
-          # "Build ROM" step), so quotes in custom_env / custom_commands /
-          # build_command survive untouched.
-          #
-          #  Phase A  at handoff time: dispatch a child run, keep BUILDING, and wait
-          #           until every child runner reports "ready" (deps installed AND a
-          #           direct Tailscale path verified to every runner it must talk to).
-          #           Failed/timed-out child -> cancel it and try again with fresh runners.
-          #  Phase B  only then stop the build, detach the volume and send GO.
-          #           The child copies the images, signals "taken" and cancels this run.
-          #           If the child fails after GO, re-attach the volume here, restart
-          #           the build and go back to phase A.
-          #
-          # Communication with the build loop in the "Build ROM" step is by flag files:
-          #   $GITHUB_WORKSPACE/handoff_requested   build is paused for a handoff, do not restart it
-          #   /tmp/gha-handoff-fatal                could not recover, the Build step must fail
-          #   /tmp/gha-build.done                   build finished, controller must exit
-          sudo tee /usr/local/bin/gha-handoff.sh >/dev/null <<'HANDOFF_EOF'
-          #!/bin/bash
-          source /usr/local/bin/gha-lib.sh
-          source /usr/local/bin/gha-direct.sh
-
-          cd /
-
-          : "${PREFLIGHT_TIMEOUT:=1200}"   # max seconds for a child to become ready
-          : "${TAKEOVER_TIMEOUT:=5400}"    # max seconds for a child to take over after GO
-          : "${HARD_LIMIT:=21300}"         # never plan past this many seconds of runner time (6h = 21600)
-          : "${COPY_RESERVE:=1800}"        # seconds that must be left for the copy after the child is ready
-          : "${MAX_ATTEMPTS:=10}"
-
-          REPO="$GITHUB_REPOSITORY"
-          WF_FILE=$(basename "${GITHUB_WORKFLOW_REF%%@*}")
-          START_TS=$(cat "$GITHUB_WORKSPACE/workflow_start_timestamp")
-
-          ACTIVE="$GITHUB_WORKSPACE/handoff_requested"   # build paused for a handoff (same flag the Build step loop watches)
-          DONE=/tmp/gha-build.done
-          FATAL=/tmp/gha-handoff-fatal
-
-          CHILD_RUN=""
-          HID=""
-          S1_IP=""
-          S2_IP=""
-
-          log() { echo "[handoff $(date -u +%H:%M:%S) +$(elapsed)s] $*"; }
-          elapsed() { echo $(( $(date +%s) - START_TS )); }
-          marker() { echo "/tmp/handoff_${HID}.$1.$2"; }
-          roles() {
-            echo main
-            echo storage
-            if [[ "${USE_STORAGE2:-false}" == "true" ]]; then echo storage2; fi
-          }
-
-          cancel_child() {
-            # Never cancel a child that already took over.
-            if [[ -n "$HID" && -e "$(marker main taken)" ]]; then
-              return 0
-            fi
-            if [[ -n "$CHILD_RUN" ]]; then
-              log "Cancelling child run $CHILD_RUN"
-              gh run cancel "$CHILD_RUN" --repo "$REPO" >/dev/null 2>&1 || true
-            fi
-            if [[ -n "$HID" ]]; then
-              rm -f /tmp/handoff_"$HID".*
-            fi
-            CHILD_RUN=""
-          }
-          trap 'cancel_child; exit 0' TERM INT
-
-          child_status() {
-            gh run view "$CHILD_RUN" --repo "$REPO" --json status -q .status 2>/dev/null || true
-          }
-
-          dispatch_child() {
-            jq -n \
-              --arg ref "$GITHUB_REF" \
-              --arg hid "$HID" \
-              --arg prun "$GITHUB_RUN_ID" \
-              --arg pip "$MY_IP" \
-              --arg s1 "$S1_IP" \
-              --arg s2 "$S2_IP" \
-              '{ref: $ref, inputs: {
-                  rom_manifest: $ENV.ROM_MANIFEST,
-                  rom_manifest_branch: $ENV.ROM_MANIFEST_BRANCH,
-                  device: $ENV.DEVICE,
-                  build_type: $ENV.BUILD_TYPE,
-                  manifest_url: $ENV.MANIFEST_URL,
-                  upload_repository: $ENV.UPLOAD_REPOSITORY,
-                  zip_pattern: $ENV.ZIP_PATTERN,
-                  custom_env: $ENV.CUSTOM_ENV,
-                  custom_commands: $ENV.CUSTOM_COMMANDS,
-                  build_command: $ENV.BUILD_COMMAND,
-                  set_custom_build_identity: $ENV.SET_CUSTOM_BUILD_IDENTITY,
-                  SWAP_SIZE: $ENV.SWAP_SIZE,
-                  ROM_SIZE: $ENV.ROM_SIZE,
-                  handoff_seconds: $ENV.HANDOFF_SECONDS,
-                  use_storage2: $ENV.USE_STORAGE2,
-                  require_direct: $ENV.REQUIRE_DIRECT,
-                  role: "main",
-                  parent_run_id: $prun,
-                  parent_tailscale_ip: $pip,
-                  old_storage_ip: $s1,
-                  old_storage2_ip: $s2,
-                  handoff_id: $hid,
-                  skip_source_sync: "true"
-                }}' |
-              gh api -X POST "repos/${REPO}/actions/workflows/${WF_FILE}/dispatches" --input - >/dev/null
-          }
-
-          # The run title ends with the handoff id (see run-name).
-          find_child_run() {
-            local i id
-            for i in {1..30}; do
-              id=$(gh run list --repo "$REPO" --workflow "$WF_FILE" --event workflow_dispatch \
-                     --limit 30 --json databaseId,displayTitle 2>/dev/null |
-                   jq -r --arg h " $HID" '[.[] | select(.displayTitle | endswith($h))][0].databaseId // empty')
-              if [[ -n "$id" ]]; then
-                echo "$id"
-                return 0
-              fi
-              sleep 5
-            done
-            return 1
-          }
-
-          # Waits until every child runner reported "ready". Returns 1 on any
-          # failure marker, when the child run ended, or on timeout.
-          preflight_wait() {
-            local start r all last_check=0
-            start=$(date +%s)
-            while (( $(date +%s) - start < PREFLIGHT_TIMEOUT )); do
-              all=true
-              for r in $(roles); do
-                if [[ -e "$(marker "$r" fail)" ]]; then
-                  log "Child runner '$r' reported failure (no direct path / setup error)."
-                  return 1
-                fi
-                [[ -e "$(marker "$r" ready)" ]] || all=false
-              done
-              if [[ "$all" == "true" ]]; then
-                log "All child runners are ready and directly connected."
-                return 0
-              fi
-              if (( $(date +%s) - last_check >= 30 )); then
-                last_check=$(date +%s)
-                if [[ "$(child_status)" == "completed" ]]; then
-                  log "Child run ended before it became ready."
-                  return 1
-                fi
-              fi
-              sleep 5
-            done
-            log "Child did not become ready within ${PREFLIGHT_TIMEOUT}s."
-            return 1
-          }
-
-          # Starts attempt N of phase A. Returns 0 when the child is ready.
-          run_attempt() {
-            local n="$1"
-            HID="${GITHUB_RUN_ID}-a${n}"
-            CHILD_RUN=""
-            MY_IP=$(tailscale ip -4 | head -n1)
-            S1_IP=$(ts_find_peer "gha-${GITHUB_RUN_ID}-storage")
-            S2_IP=""
-            if [[ "${USE_STORAGE2:-false}" == "true" ]]; then
-              S2_IP=$(ts_find_peer "gha-${GITHUB_RUN_ID}-storage2")
-            fi
-            log "Handoff attempt $n (id $HID): parent=$MY_IP storage=$S1_IP storage2=${S2_IP:-none}"
-            if [[ -z "$S1_IP" ]]; then
-              log "Could not find the STORAGE runner on Tailscale."
-              return 1
-            fi
-            rm -f /tmp/handoff_"$HID".*
-            if ! dispatch_child; then
-              log "Dispatching the child run failed."
-              return 1
-            fi
-            CHILD_RUN=$(find_child_run) || { log "Could not find the child run."; return 1; }
-            log "Child run: $CHILD_RUN"
-            preflight_wait
-          }
-
-          # Same mechanism the original watchdog used: quit the screen session,
-          # TERM then KILL run_build.sh. detach_volume then kills whatever still
-          # uses the volume.
-          stop_build() {
-            touch "$ACTIVE"
-            log "Stopping the build..."
-            if screen -list | grep -q "android-build"; then
-              screen -S android-build -X quit || true
-            fi
-            pkill -TERM -f "/storage/android-rom/rom/run_build.sh" || true
-            sleep 15
-            pkill -KILL -f "/storage/android-rom/rom/run_build.sh" || true
-            log "Build process termination completed."
-          }
-
-          # The child failed after GO: take the volume back and resume building.
-          recover() {
-            log "Recovering: re-attaching the volume and resuming the build."
-            cancel_child
-            if attach_rom_loop >/dev/null &&
-               nbd_attach "$S1_IP" "$STORAGE_NBD_DEV" android-storage 24 &&
-               { [[ -z "$S2_IP" ]] || nbd_attach "$S2_IP" "$STORAGE2_NBD_DEV" android-storage2 24; } &&
-               activate_volume &&
-               mount_volume; then
-              show_volume
-              log "Volume is back. Restarting the build."
-              rm -f "$ACTIVE"
-              return 0
-            fi
-            log "ERROR: could not re-attach the volume. Failing the build."
-            touch "$FATAL"
-            rm -f "$ACTIVE"
-            exit 1
-          }
-
-          # Everything after "all children are ready".
-          phase_b() {
-            local now deadline left status r
-            log "PHASE B: stopping the build and releasing the volume."
-            stop_build
-            detach_volume
-            # The ROM NBD server ("Setup ROM NBD server" step) is still running
-            # and now serves a quiescent rom.img.
-            touch "/tmp/handoff_${HID}.go"
-            log "GO sent. Waiting for the child to take over."
-
-            now=$(date +%s)
-            deadline=$(( now + TAKEOVER_TIMEOUT ))
-            left=$(( HARD_LIMIT - $(elapsed) ))
-            if (( now + left < deadline )); then deadline=$(( now + left )); fi
-
-            while (( $(date +%s) < deadline )); do
-              if [[ -e "$(marker main taken)" ]]; then
-                log "Child has taken over. Waiting for it to cancel this run."
-                while true; do sleep 30; done
-              fi
-              for r in $(roles); do
-                if [[ -e "$(marker "$r" fail)" ]]; then
-                  log "Child runner '$r' failed after GO."
-                  recover
-                  return 0
-                fi
-              done
-              status=$(child_status)
-              if [[ "$status" == "completed" ]]; then
-                log "Child run ended without taking over."
-                recover
-                return 0
-              fi
-              sleep 15
-            done
-            log "Child did not take over in time."
-            recover
-          }
-
-          budget_ok() {
-            (( $(elapsed) + PREFLIGHT_TIMEOUT + COPY_RESERVE <= HARD_LIMIT ))
-          }
-
-          # ------------------------------------------------------------------
-          log "Controller started. Handoff at ${HANDOFF_SECONDS}s (workflow ${WF_FILE})."
-          attempt=0
-          while [[ ! -f "$DONE" ]]; do
-            if (( $(elapsed) < HANDOFF_SECONDS )); then
-              sleep 15
-              continue
-            fi
-            if (( attempt >= MAX_ATTEMPTS )) || ! budget_ok; then
-              log "ERROR: out of time/attempts for a handoff with a direct connection ($attempt attempts). The build continues until the runner is stopped."
-              while [[ ! -f "$DONE" ]]; do sleep 30; done
-              exit 0
-            fi
-            attempt=$(( attempt + 1 ))
-            if run_attempt "$attempt"; then
-              if [[ -f "$DONE" ]]; then
-                cancel_child
-                exit 0
-              fi
-              phase_b
-            else
-              cancel_child
-              sleep 10
-            fi
-          done
-          cancel_child
-          exit 0
-          HANDOFF_EOF
-
-          sudo chmod +x /usr/local/bin/gha-handoff.sh
-          bash -n /usr/local/bin/gha-handoff.sh
-
-
-      - name: Connect to Tailscale
-        uses: tailscale/github-action@v4
-        with:
-          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
-          version: latest
-
-
-      - name: Get Tailscale IP
-        id: tailscale_ip
-        shell: bash
-        run: |
-          set -e
-
-          sudo tailscale set --hostname="gha-${{ github.run_id }}-${JOB_ROLE}"
-
-          TS_IP=$(tailscale ip -4)
-
-          if [[ -z "$TS_IP" ]]; then
-            echo "ERROR: Could not determine Tailscale IPv4."
-            exit 1
-          fi
-
-          echo "Tailscale IPv4: $TS_IP"
-          echo "ip=$TS_IP" >> "$GITHUB_OUTPUT"
-
-
-      - name: Configure Git
-        if: inputs.role == 'main'
-        run: |
-          if [ "${{ github.actor }}" = "TheGamerKing561" ]; then
-            git config --global user.name "TheGamerKing"
-            git config --global user.email "eyadtamer2121@gmail.com"
-          else
-            git config --global user.name "${{ github.actor }}"
-            git config --global user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
-          fi
-          git config --global trailer.changeid.key "Change-Id"
-
-
-      - name: Configure Git LFS
-        if: inputs.role == 'main'
-        run: git lfs install
-
 
       - name: Authenticate GitHub CLI
         env:
@@ -997,6 +654,519 @@ jobs:
           else
             echo "No GITCOOKIES secret set, skipping AOSP auth"
           fi
+
+
+      - name: Check direct connectivity
+        shell: bash
+        run: |
+          set -e
+          source /usr/local/bin/gha-lib.sh
+          source /usr/local/bin/gha-direct.sh
+
+          if [[ -n "$HANDOFF_NUMBER" ]]; then
+            echo "Handoff runner #$HANDOFF_NUMBER (run attempt $GITHUB_RUN_ATTEMPT), parent run $PARENT_RUN_ID"
+            # Find the parent runner and its storage runners from the parent run id.
+            resolve_parent
+            # Direct paths to the parent (rom.img) and to the new STORAGE (+ STORAGE2)
+            # runners. On failure this tells the parent, which cancels this run and
+            # re-runs it (gh run rerun) on fresh runners.
+            builder_gate
+          else
+            echo "Initial runner (run attempt $GITHUB_RUN_ATTEMPT)"
+            # Direct paths to the STORAGE (+ STORAGE2) runners of this run. On failure
+            # the run is cancelled so that it can be re-run (Re-run all jobs) at once.
+            first_run_gate
+          fi
+
+
+      - name: Run cleanup
+        uses: justinthelaw/maximize-github-runner-space@main
+
+
+      - name: Run second cleanup
+        uses: rokibhasansagar/slimhub_actions@main
+
+
+      - name: Swap Space
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: ${{ inputs.SWAP_SIZE }}
+
+
+      - name: Install ROM build dependencies
+        run: |
+          sudo apt update
+          sudo apt upgrade -y
+          sudo apt install -y \
+            bc \
+            bison \
+            build-essential \
+            ccache \
+            curl \
+            erofs-utils \
+            flex \
+            g++-multilib \
+            gcc-multilib \
+            git \
+            git-lfs \
+            gnupg \
+            gperf \
+            imagemagick \
+            protobuf-compiler \
+            python3-protobuf \
+            lib32readline-dev \
+            lib32z1-dev \
+            libdw-dev \
+            libelf-dev \
+            libgnutls28-dev \
+            lz4 \
+            libsdl1.2-dev \
+            libssl-dev \
+            libxml2 \
+            libxml2-utils \
+            lzop \
+            pngcrush \
+            schedtool \
+            squashfs-tools \
+            xsltproc \
+            xxd \
+            zip \
+            zlib1g-dev
+
+          wget https://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2_amd64.deb
+          sudo dpkg -i libtinfo5_6.3-2_amd64.deb
+          rm -f libtinfo5_6.3-2_amd64.deb
+
+          wget https://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libncurses5_6.3-2_amd64.deb
+          sudo dpkg -i libncurses5_6.3-2_amd64.deb
+          rm -f libncurses5_6.3-2_amd64.deb
+
+          # Build Python 2.7 from source
+          cd /tmp
+          wget https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tgz
+          tar xzf Python-2.7.18.tgz
+          cd Python-2.7.18
+          
+          ./configure --prefix=/usr/local/python2.7
+          make -j$(nproc)
+          sudo make install
+          
+          # Symlink to python2
+          sudo ln -sf /usr/local/python2.7/bin/python2.7 /usr/bin/python2
+          python2 --version
+          
+
+
+      - name: Install handoff dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y \
+            nbd-client \
+            nbd-server \
+            openssh-server \
+            gh \
+            rsync \
+            sshpass
+
+
+      - name: Install LVM and merged-volume helpers
+        shell: bash
+        run: |
+          set -e
+
+          sudo apt install -y lvm2 psmisc
+          sudo modprobe dm_mod || true
+
+          source /usr/local/bin/gha-lib.sh
+          configure_lvm
+
+          echo "LVM version:"
+          sudo lvm version || true
+
+
+      - name: Install handoff controller
+        shell: bash
+        run: |
+          set -e
+
+          # Runs in the background on the current MAIN runner while the build
+          # runs. All settings come from environment variables (set by the
+          # "Build ROM" step), so quotes in custom_env / custom_commands /
+          # build_command survive untouched.
+          #
+          #  Phase A  at handoff time: dispatch the handoff run (once) and keep BUILDING.
+          #           Wait until every runner of the handoff run reports "ready" (deps
+          #           installed AND a direct Tailscale path verified to every runner it
+          #           must talk to). If an attempt fails or times out, cancel the run,
+          #           wait until it has ended and RE-RUN THE SAME RUN (gh run rerun) to
+          #           get fresh runners. Every re-run is a new run attempt of the same run.
+          #  Phase B  only then stop the build, detach the volume and send GO.
+          #           The handoff runner copies the images, signals "taken" and cancels
+          #           this run. If it fails after GO, re-attach the volume here, restart
+          #           the build and go back to phase A (which re-runs the same run again).
+          #
+          # Handoff runs are numbered: the initial run starts handoff #1, the runner of
+          # handoff #1 starts #2, and so on. Marker files on this runner are named
+          # /tmp/handoff_<number>.a<run attempt>.<role>.<state>.
+          #
+          # Communication with the build loop in the "Build ROM" step is by flag files:
+          #   $GITHUB_WORKSPACE/handoff_requested   build is paused for a handoff, do not restart it
+          #   /tmp/gha-handoff-fatal                could not recover, the Build step must fail
+          #   /tmp/gha-build.done                   build finished, controller must exit
+          sudo tee /usr/local/bin/gha-handoff.sh >/dev/null <<'HANDOFF_EOF'
+          #!/bin/bash
+          source /usr/local/bin/gha-lib.sh
+          source /usr/local/bin/gha-direct.sh
+
+          cd /
+
+          : "${PREFLIGHT_TIMEOUT:=1200}"   # max seconds for a handoff attempt to become ready
+          : "${TAKEOVER_TIMEOUT:=5400}"    # max seconds for the handoff runner to take over after GO
+          : "${HARD_LIMIT:=21300}"         # never plan past this many seconds of runner time (6h = 21600)
+          : "${COPY_RESERVE:=1800}"        # seconds that must be left for the copy after the handoff runner is ready
+          : "${MAX_ATTEMPTS:=10}"
+
+          REPO="$GITHUB_REPOSITORY"
+          WF_FILE=$(basename "${GITHUB_WORKFLOW_REF%%@*}")
+          START_TS=$(cat "$GITHUB_WORKSPACE/workflow_start_timestamp")
+
+          ORIGIN="${HANDOFF_ORIGIN:-$GITHUB_RUN_ID}"  # run id of the initial run (shown in the run names)
+          NEXT_N=$(( ${HANDOFF_NUMBER:-0} + 1 ))      # number of the handoff run this controller starts
+
+          ACTIVE="$GITHUB_WORKSPACE/handoff_requested"   # build paused for a handoff (same flag the Build step loop watches)
+          DONE=/tmp/gha-build.done
+          FATAL=/tmp/gha-handoff-fatal
+
+          CHILD_RUN=""   # the handoff run: dispatched ONCE, then re-run with "gh run rerun"
+          CHILD_ATT=0    # its current run attempt
+          MY_IP=""
+          S1_IP=""
+          S2_IP=""
+
+          log() { echo "[handoff #${NEXT_N} $(date -u +%H:%M:%S) +$(elapsed)s] $*"; }
+          elapsed() { echo $(( $(date +%s) - START_TS )); }
+          # Marker files written by the handoff runners over SSH (see gha-direct.sh: hk).
+          marker() { echo "/tmp/handoff_${NEXT_N}.a${CHILD_ATT}.$1.$2"; }
+          roles() {
+            echo main
+            echo storage
+            if [[ "${USE_STORAGE2:-false}" == "true" ]]; then echo storage2; fi
+          }
+
+          # Used when this controller exits: cancel a handoff run that has not taken over.
+          cancel_child() {
+            if (( CHILD_ATT > 0 )) && [[ -e "$(marker main taken)" ]]; then
+              return 0
+            fi
+            if [[ -n "$CHILD_RUN" ]]; then
+              log "Cancelling handoff run $CHILD_RUN"
+              gh run cancel "$CHILD_RUN" --repo "$REPO" >/dev/null 2>&1 || true
+            fi
+          }
+          trap 'cancel_child; exit 0' TERM INT
+
+          child_api() {
+            gh api "repos/${REPO}/actions/runs/${CHILD_RUN}" --jq "$1" 2>/dev/null || true
+          }
+          child_status() { child_api '.status'; }
+          child_attempt() { child_api '.run_attempt'; }
+
+          dispatch_child() {
+            jq -n \
+              --arg ref "$GITHUB_REF" \
+              --arg handoff "${ORIGIN} #${NEXT_N}" \
+              --arg prun "$GITHUB_RUN_ID" \
+              '{ref: $ref, inputs: {
+                  rom_manifest: ($ENV.ROM_MANIFEST // ""),
+                  rom_manifest_branch: ($ENV.ROM_MANIFEST_BRANCH // ""),
+                  device: ($ENV.DEVICE // ""),
+                  build_type: ($ENV.BUILD_TYPE // ""),
+                  manifest_url: ($ENV.MANIFEST_URL // ""),
+                  upload_repository: ($ENV.UPLOAD_REPOSITORY // ""),
+                  zip_pattern: ($ENV.ZIP_PATTERN // ""),
+                  custom_env: ($ENV.CUSTOM_ENV // ""),
+                  custom_commands: ($ENV.CUSTOM_COMMANDS // ""),
+                  build_command: ($ENV.BUILD_COMMAND // ""),
+                  set_custom_build_identity: ($ENV.SET_CUSTOM_BUILD_IDENTITY // "false"),
+                  SWAP_SIZE: ($ENV.SWAP_SIZE // ""),
+                  ROM_SIZE: ($ENV.ROM_SIZE // ""),
+                  handoff_seconds: ($ENV.HANDOFF_SECONDS // ""),
+                  use_storage2: ($ENV.USE_STORAGE2 // "false"),
+                  require_direct: ($ENV.REQUIRE_DIRECT // "true"),
+                  parent_run_id: $prun,
+                  handoff: $handoff
+                }}' |
+              gh api -X POST "repos/${REPO}/actions/workflows/${WF_FILE}/dispatches" --input - >/dev/null
+          }
+
+          # The run title ends with " <origin run id> #<handoff number>" (see run-name).
+          find_child_run() {
+            local i id
+            for i in {1..30}; do
+              id=$(gh run list --repo "$REPO" --workflow "$WF_FILE" --event workflow_dispatch \
+                     --limit 50 --json databaseId,displayTitle 2>/dev/null |
+                   jq -r --arg t " ${ORIGIN} #${NEXT_N}" \
+                     '[.[] | select(.displayTitle | endswith($t))] | max_by(.databaseId) | .databaseId // empty')
+              if [[ -n "$id" ]]; then
+                echo "$id"
+                return 0
+              fi
+              sleep 5
+            done
+            return 1
+          }
+
+          # Dispatches the handoff run (only the first time).
+          start_child() {
+            rm -f /tmp/handoff_"${NEXT_N}".*
+            if ! dispatch_child; then
+              log "Dispatching the handoff run failed."
+              return 1
+            fi
+            CHILD_RUN=$(find_child_run) || { log "Could not find the handoff run."; CHILD_RUN=""; return 1; }
+            CHILD_ATT=$(child_attempt)
+            CHILD_ATT=${CHILD_ATT:-1}
+            log "Handoff run: $CHILD_RUN (run attempt $CHILD_ATT)"
+          }
+
+          # Cancels the handoff run and waits until it has really ended. A run can only be
+          # re-run once it is completed.
+          stop_child() {
+            local i st
+            [[ -n "$CHILD_RUN" ]] || return 0
+            st=$(child_status)
+            [[ "$st" == "completed" ]] && return 0
+            log "Cancelling handoff run $CHILD_RUN (run attempt $CHILD_ATT)"
+            gh run cancel "$CHILD_RUN" --repo "$REPO" >/dev/null 2>&1 || true
+            for i in {1..60}; do
+              sleep 5
+              st=$(child_status)
+              [[ "$st" == "completed" ]] && return 0
+              if (( i == 24 )); then
+                log "Handoff run still not completed, forcing the cancellation."
+                gh api -X POST "repos/${REPO}/actions/runs/${CHILD_RUN}/force-cancel" >/dev/null 2>&1 || true
+              fi
+            done
+            return 1
+          }
+
+          # New runners for the SAME handoff run: gh run rerun (new run attempt, same inputs).
+          rerun_child() {
+            local want=$(( CHILD_ATT + 1 )) i
+            if ! stop_child; then
+              log "The handoff run did not stop."
+              return 1
+            fi
+            rm -f /tmp/handoff_"${NEXT_N}".a"${want}".*
+            for i in {1..12}; do
+              if gh run rerun "$CHILD_RUN" --repo "$REPO" >/dev/null 2>&1; then
+                break
+              fi
+              if (( i == 12 )); then
+                log "gh run rerun failed."
+                return 1
+              fi
+              sleep 5
+            done
+            for i in {1..36}; do
+              if [[ "$(child_attempt)" == "$want" ]]; then
+                CHILD_ATT=$want
+                return 0
+              fi
+              sleep 5
+            done
+            log "The re-run did not start."
+            return 1
+          }
+
+          # Waits until every runner of the handoff run reported "ready". Returns 1 on
+          # any failure marker, when the handoff run ended, or on timeout.
+          preflight_wait() {
+            local start r all last_check=0
+            start=$(date +%s)
+            while (( $(date +%s) - start < PREFLIGHT_TIMEOUT )); do
+              all=true
+              for r in $(roles); do
+                if [[ -e "$(marker "$r" fail)" ]]; then
+                  log "Handoff runner '$r' reported failure (no direct path / setup error)."
+                  return 1
+                fi
+                [[ -e "$(marker "$r" ready)" ]] || all=false
+              done
+              if [[ "$all" == "true" ]]; then
+                log "All handoff runners are ready and directly connected."
+                return 0
+              fi
+              if (( $(date +%s) - last_check >= 30 )); then
+                last_check=$(date +%s)
+                if [[ "$(child_status)" == "completed" ]]; then
+                  log "The handoff run ended before it became ready."
+                  return 1
+                fi
+              fi
+              sleep 5
+            done
+            log "The handoff run did not become ready within ${PREFLIGHT_TIMEOUT}s."
+            return 1
+          }
+
+          # One attempt of phase A: get a (new) set of runners and wait until they are
+          # ready. First time: dispatch. Every later time: re-run the same run.
+          run_attempt() {
+            local n="$1"
+            MY_IP=$(tailscale ip -4 | head -n1)
+            S1_IP=$(ts_find_peer "$(ts_host storage)")
+            S2_IP=""
+            if [[ "${USE_STORAGE2:-false}" == "true" ]]; then
+              S2_IP=$(ts_find_peer "$(ts_host storage2)")
+            fi
+            log "Attempt $n: parent=$MY_IP storage=$S1_IP storage2=${S2_IP:-none}"
+            if [[ -z "$S1_IP" ]]; then
+              log "Could not find the STORAGE runner on Tailscale."
+              return 1
+            fi
+
+            if [[ -z "$CHILD_RUN" ]]; then
+              start_child || return 1
+            elif rerun_child; then
+              log "Re-ran handoff run $CHILD_RUN (run attempt $CHILD_ATT)"
+            else
+              # Last resort, e.g. the token may not be allowed to re-run workflows.
+              log "Re-running failed; dispatching the handoff run again instead."
+              CHILD_RUN=""
+              CHILD_ATT=0
+              start_child || return 1
+            fi
+            preflight_wait
+          }
+
+          # Same mechanism the original watchdog used: quit the screen session,
+          # TERM then KILL run_build.sh. detach_volume then kills whatever still
+          # uses the volume.
+          stop_build() {
+            touch "$ACTIVE"
+            log "Stopping the build..."
+            if screen -list | grep -q "android-build"; then
+              screen -S android-build -X quit || true
+            fi
+            pkill -TERM -f "/storage/android-rom/rom/run_build.sh" || true
+            sleep 15
+            pkill -KILL -f "/storage/android-rom/rom/run_build.sh" || true
+            log "Build process termination completed."
+          }
+
+          # The handoff run failed after GO: take the volume back and resume building.
+          recover() {
+            log "Recovering: re-attaching the volume and resuming the build."
+            stop_child || true
+            if attach_rom_loop >/dev/null &&
+               nbd_attach "$S1_IP" "$STORAGE_NBD_DEV" android-storage 24 &&
+               { [[ -z "$S2_IP" ]] || nbd_attach "$S2_IP" "$STORAGE2_NBD_DEV" android-storage2 24; } &&
+               activate_volume &&
+               mount_volume; then
+              show_volume
+              log "Volume is back. Restarting the build."
+              rm -f "$ACTIVE"
+              return 0
+            fi
+            log "ERROR: could not re-attach the volume. Failing the build."
+            touch "$FATAL"
+            rm -f "$ACTIVE"
+            exit 1
+          }
+
+          # Everything after "all handoff runners are ready".
+          phase_b() {
+            local now deadline left status r
+            log "PHASE B: stopping the build and releasing the volume."
+            stop_build
+            detach_volume
+            # The ROM NBD server ("Setup ROM NBD server" step) is still running
+            # and now serves a quiescent rom.img.
+            touch "/tmp/handoff_${NEXT_N}.a${CHILD_ATT}.go"
+            log "GO sent. Waiting for the handoff runner to take over."
+
+            now=$(date +%s)
+            deadline=$(( now + TAKEOVER_TIMEOUT ))
+            left=$(( HARD_LIMIT - $(elapsed) ))
+            if (( now + left < deadline )); then deadline=$(( now + left )); fi
+
+            while (( $(date +%s) < deadline )); do
+              if [[ -e "$(marker main taken)" ]]; then
+                log "The handoff runner has taken over. Waiting for it to cancel this run."
+                while true; do sleep 30; done
+              fi
+              for r in $(roles); do
+                if [[ -e "$(marker "$r" fail)" ]]; then
+                  log "Handoff runner '$r' failed after GO."
+                  recover
+                  return 0
+                fi
+              done
+              status=$(child_status)
+              if [[ "$status" == "completed" ]]; then
+                log "The handoff run ended without taking over."
+                recover
+                return 0
+              fi
+              sleep 15
+            done
+            log "The handoff runner did not take over in time."
+            recover
+          }
+
+          budget_ok() {
+            (( $(elapsed) + PREFLIGHT_TIMEOUT + COPY_RESERVE <= HARD_LIMIT ))
+          }
+
+          # ------------------------------------------------------------------
+          log "Controller started. Handoff at ${HANDOFF_SECONDS}s (workflow ${WF_FILE}, initial run ${ORIGIN})."
+          attempt=0
+          while [[ ! -f "$DONE" ]]; do
+            if (( $(elapsed) < HANDOFF_SECONDS )); then
+              sleep 15
+              continue
+            fi
+            if (( attempt >= MAX_ATTEMPTS )) || ! budget_ok; then
+              log "ERROR: out of time/attempts for a handoff with a direct connection ($attempt attempts). The build continues until the runner is stopped."
+              while [[ ! -f "$DONE" ]]; do sleep 30; done
+              exit 0
+            fi
+            attempt=$(( attempt + 1 ))
+            if run_attempt "$attempt"; then
+              if [[ -f "$DONE" ]]; then
+                cancel_child
+                exit 0
+              fi
+              phase_b
+            else
+              # Free the runners right away; the next attempt re-runs this run.
+              stop_child || true
+              sleep 5
+            fi
+          done
+          cancel_child
+          exit 0
+          HANDOFF_EOF
+
+          sudo chmod +x /usr/local/bin/gha-handoff.sh
+          bash -n /usr/local/bin/gha-handoff.sh
+
+
+      - name: Configure Git
+        run: |
+          if [ "${{ github.actor }}" = "TheGamerKing561" ]; then
+            git config --global user.name "TheGamerKing"
+            git config --global user.email "eyadtamer2121@gmail.com"
+          else
+            git config --global user.name "${{ github.actor }}"
+            git config --global user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
+          fi
+          git config --global trailer.changeid.key "Change-Id"
+
+
+      - name: Configure Git LFS
+        run: git lfs install
 
 
       - name: Start Background SSH & Tunnel
@@ -1047,13 +1217,13 @@ jobs:
           echo "=========================================="
           echo "BACKGROUND SSH AND TUNNEL READY"
           echo "=========================================="
-          echo "Role: ${{ inputs.role }}"
+          echo "Role: $JOB_ROLE"
           echo "Cloudflare hostname: $TUNNEL_HOST"
           echo "=========================================="
 
 
       - name: Install repo tool
-        if: inputs.role == 'main' && !inputs.skip_source_sync
+        if: inputs.handoff == ''
         run: |
           mkdir -p ~/bin
           curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
@@ -1066,7 +1236,7 @@ jobs:
       #   rom.img (local loop)  +  STORAGE (NBD)  [+ STORAGE2 (NBD)]
       # ==========================================================
       - name: Create merged volume
-        if: inputs.role == 'main' && !inputs.skip_source_sync
+        if: inputs.handoff == ''
         shell: bash
         env:
           ROM_SIZE_GB: ${{ inputs.ROM_SIZE }}
@@ -1079,12 +1249,12 @@ jobs:
           echo "WAITING FOR STORAGE / STORAGE2 RUNNERS"
           echo "=========================================="
 
-          STORAGE_IP=$(wait_for_peer "gha-${GITHUB_RUN_ID}-storage")
+          STORAGE_IP=$(wait_for_peer "$(ts_host storage)")
           echo "STORAGE runner IP: $STORAGE_IP"
           PEER_IPS=("$STORAGE_IP")
 
           if [[ "$USE_STORAGE2" == "true" ]]; then
-            STORAGE2_IP=$(wait_for_peer "gha-${GITHUB_RUN_ID}-storage2")
+            STORAGE2_IP=$(wait_for_peer "$(ts_host storage2)")
             echo "STORAGE2 runner IP: $STORAGE2_IP"
             PEER_IPS+=("$STORAGE2_IP")
           fi
@@ -1094,9 +1264,10 @@ jobs:
           echo "=========================================="
 
           # NBD over a DERP relay is far too slow (~1.5 MB/s) and breaks with
-          # I/O errors. Nothing has been built yet, so fail fast: re-run the
-          # workflow to get new runners.
-          gate_or_die main "${PEER_IPS[@]}"
+          # I/O errors. The first check ran at the very start of the job; this
+          # re-checks right before the volume is created. Nothing has been built
+          # yet, so fail fast (the run is cancelled so it can be re-run at once).
+          GATE_FAIL_HOOK=cancel_own_run gate_or_die main "${PEER_IPS[@]}"
 
           nbd_attach "$STORAGE_IP" "$STORAGE_NBD_DEV" android-storage
           if [[ "$USE_STORAGE2" == "true" ]]; then
@@ -1136,7 +1307,7 @@ jobs:
 
 
       - name: Initialize source
-        if: inputs.role == 'main' && !inputs.skip_source_sync
+        if: inputs.handoff == ''
         run: |
           set -e
 
@@ -1152,7 +1323,7 @@ jobs:
 
 
       - name: Download local manifest
-        if: inputs.role == 'main' && !inputs.skip_source_sync
+        if: inputs.handoff == ''
         run: |
           set -e
 
@@ -1167,7 +1338,7 @@ jobs:
 
 
       - name: Sync sources
-        if: inputs.role == 'main' && !inputs.skip_source_sync
+        if: inputs.handoff == ''
         shell: bash
         run: |
           cd /storage/android-rom/rom
@@ -1293,7 +1464,7 @@ jobs:
       # every child runner is ready AND has a direct Tailscale path.
       # ==========================================================
       - name: Builder - Download workspace
-        if: inputs.skip_source_sync
+        if: inputs.handoff != ''
         shell: bash
         env:
           SSHPASS: ${{ secrets.userpassword }}
@@ -1303,29 +1474,30 @@ jobs:
           source /usr/local/bin/gha-direct.sh
 
           echo "=========================================="
-          echo "BUILDER RUNNER (handoff $HANDOFF_ID)"
+          echo "BUILDER RUNNER (handoff #$HANDOFF_NUMBER, run attempt $GITHUB_RUN_ATTEMPT)"
           echo "=========================================="
 
-          PARENT_TS_IP="${{ inputs.parent_tailscale_ip }}"
+          resolve_parent
 
           echo "Parent run: ${{ inputs.parent_run_id }}"
           echo "Parent Tailscale IP: $PARENT_TS_IP"
           echo "Builder Tailscale IP: $(tailscale ip -4)"
           echo
 
-          if [[ -z "$PARENT_TS_IP" || -z "$HANDOFF_ID" ]]; then
-            echo "ERROR: parent_tailscale_ip / handoff_id is empty."
+          if [[ -z "$PARENT_TS_IP" || -z "$HANDOFF_NUMBER" ]]; then
+            echo "ERROR: parent runner / handoff number unknown."
             exit 1
           fi
 
           # ==========================================================
-          # CHECK FOR DIRECT TAILSCALE PATHS
+          # RE-CHECK THE DIRECT TAILSCALE PATHS
           # ==========================================================
-          # Needs a direct path to the parent (rom.img) and to the new
-          # STORAGE (+ STORAGE2) runners (NBD). A relayed path is ~1.5 MB/s
-          # and breaks with I/O errors. On failure this tells the parent and
-          # exits; the parent then cancels this run and dispatches a new one
-          # with fresh runners.
+          # The first check ran at the very start of this job (before the
+          # dependency install). Needs a direct path to the parent (rom.img) and
+          # to the new STORAGE (+ STORAGE2) runners (NBD). A relayed path is
+          # ~1.5 MB/s and breaks with I/O errors. On failure this tells the
+          # parent and exits; the parent then cancels this run and re-runs it
+          # (gh run rerun) on fresh runners.
 
           echo "=========================================="
           echo "CHECKING FOR DIRECT TAILSCALE PATHS"
@@ -1425,11 +1597,9 @@ jobs:
 
 
       - name: Builder - Mount merged volume
-        if: inputs.skip_source_sync
+        if: inputs.handoff != ''
         shell: bash
         env:
-          OLD_STORAGE_IP: ${{ inputs.old_storage_ip }}
-          OLD_STORAGE2_IP: ${{ inputs.old_storage2_ip }}
           USE_STORAGE2: ${{ inputs.use_storage2 }}
           PARENT_RUN_ID: ${{ inputs.parent_run_id }}
         run: |
@@ -1444,16 +1614,12 @@ jobs:
           echo "WAITING FOR NEW STORAGE / STORAGE2 RUNNERS"
           echo "=========================================="
 
-          echo "Old STORAGE IP: ${OLD_STORAGE_IP:-none}"
-
-          STORAGE_IP=$(wait_for_peer "gha-${GITHUB_RUN_ID}-storage" "$OLD_STORAGE_IP")
+          STORAGE_IP=$(wait_for_peer "$(ts_host storage)")
           echo "New STORAGE runner IP: $STORAGE_IP"
           nbd_attach "$STORAGE_IP" "$STORAGE_NBD_DEV" android-storage
 
           if [[ "$USE_STORAGE2" == "true" ]]; then
-            echo "Old STORAGE2 IP: ${OLD_STORAGE2_IP:-none}"
-
-            STORAGE2_IP=$(wait_for_peer "gha-${GITHUB_RUN_ID}-storage2" "$OLD_STORAGE2_IP")
+            STORAGE2_IP=$(wait_for_peer "$(ts_host storage2)")
             echo "New STORAGE2 runner IP: $STORAGE2_IP"
             nbd_attach "$STORAGE2_IP" "$STORAGE2_NBD_DEV" android-storage2
           fi
@@ -1506,7 +1672,6 @@ jobs:
 
 
       - name: Setup ROM NBD server
-        if: inputs.role == 'main'
         shell: bash
         run: |
           set -e
@@ -1544,7 +1709,6 @@ jobs:
 
 
       - name: Build ROM
-        if: inputs.role == 'main'
         shell: bash
         env:
           CUSTOM_ENV: ${{ inputs.custom_env }}
@@ -1643,17 +1807,18 @@ jobs:
           # ==========================================================
           # HANDOFF CONTROLLER
           # ==========================================================
-          # At handoff time it dispatches a new runner but KEEPS BUILDING until
-          # the new runners are ready and directly connected. Only then it stops
-          # the build (touching handoff_requested), detaches the volume and sends
-          # GO. If the new runner fails after that, it re-attaches the volume,
-          # removes handoff_requested (the loop below restarts the build) and
-          # tries again with fresh runners.
+          # At handoff time it starts the next handoff run (#1, #2, ...) but KEEPS
+          # BUILDING until its runners are ready and directly connected; if they are
+          # not, that run is re-run (gh run rerun) on fresh runners. Only then it
+          # stops the build (touching handoff_requested), detaches the volume and
+          # sends GO. If the handoff runner fails after that, it re-attaches the
+          # volume, removes handoff_requested (the loop below restarts the build)
+          # and tries again by re-running the same handoff run.
 
           echo "=========================================="
           echo "STARTING HANDOFF CONTROLLER"
           echo "=========================================="
-          echo "Role: ${{ inputs.role }}"
+          echo "Role: $JOB_ROLE"
           echo "Handoff after: ${HANDOFF_SECONDS} seconds of runner time"
           echo "=========================================="
 
@@ -1748,7 +1913,6 @@ jobs:
 
       - name: Prepare release assets
         id: prepare
-        if: inputs.role == 'main'
         shell: bash
         run: |
           cd /storage/android-rom/rom/out
@@ -1823,7 +1987,6 @@ jobs:
 
 
       - name: Create GitHub Release
-        if: inputs.role == 'main'
         shell: bash
         run: |
           cd "${{ steps.prepare.outputs.out_dir }}"
@@ -1837,7 +2000,6 @@ jobs:
             --title "${{ inputs.rom_manifest_branch }} for ${{ inputs.device }} (${{ steps.prepare.outputs.title_date }})" \
             --notes-file release_notes.md
 
-
   storage:
     if: always()
     runs-on: ubuntu-24.04
@@ -1846,33 +2008,152 @@ jobs:
 
     steps:
 
-      - name: Run cleanup
-        uses: justinthelaw/maximize-github-runner-space@main
+      # ------------------------------------------------------------------
+      # The direct-connection check comes FIRST (right after the timestamp), before
+      # the long cleanup / dependency steps, so an unlucky runner placement is
+      # detected within minutes. Tailscale, the hostname and the small helper
+      # scripts have to exist before anything can be checked, so they come first.
+      # ------------------------------------------------------------------
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          version: latest
 
 
-      - name: Run second cleanup
-        uses: rokibhasansagar/slimhub_actions@main
-
-
-      - name: Install handoff dependencies
-        if: inputs.role == 'main' || inputs.role == 'storage' || inputs.role == 'storage2'
+      - name: Get Tailscale IP
+        id: tailscale_ip
+        shell: bash
         run: |
-          sudo apt update
-          sudo apt install -y \
-            nbd-client \
-            nbd-server \
-            openssh-server \
-            gh \
-            rsync \
-            sshpass
+          set -e
+
+          sudo tailscale set --hostname="gha-${{ github.run_id }}-a${{ github.run_attempt }}-${JOB_ROLE}"
+
+          TS_IP=$(tailscale ip -4)
+
+          if [[ -z "$TS_IP" ]]; then
+            echo "ERROR: Could not determine Tailscale IPv4."
+            exit 1
+          fi
+
+          echo "Tailscale IPv4: $TS_IP"
+          echo "ip=$TS_IP" >> "$GITHUB_OUTPUT"
+
+
+      - name: Prepare direct-connection check
+        shell: bash
+        run: |
+          set -e
+
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq sshpass
 
           sudo tee /usr/local/bin/gha-direct.sh >/dev/null <<'DIRECT_EOF'
           # Helpers for direct-path (non-relay) Tailscale checks and for the
           # parent <-> child handoff handshake.
-          # Uses: REQUIRE_DIRECT HANDOFF_ID PARENT_TS_IP SSHPASS
+          # Uses: REQUIRE_DIRECT HANDOFF PARENT_RUN_ID SSHPASS GITHUB_RUN_ID GITHUB_RUN_ATTEMPT
+
+          # The "handoff" input is "<run id of the initial run> #<handoff number>" and empty
+          # for the initial run. These are derived from it:
+          #   HANDOFF_ORIGIN  run id of the initial run
+          #   HANDOFF_NUMBER  1 for the first handoff runner, 2 for the second, ... (empty = initial run)
+          HANDOFF_ORIGIN="${HANDOFF%% *}"
+          HANDOFF_NUMBER=""
+          if [[ "${HANDOFF:-}" == *"#"* ]]; then
+            HANDOFF_NUMBER="${HANDOFF##*#}"
+          fi
+
+          # Tailscale hostname of a runner of THIS run attempt. The attempt number is part
+          # of the name because re-running a run (gh run rerun) keeps the run id, and the
+          # nodes of the previous attempt may still be listed for a while.
+          ts_host() {
+            echo "gha-${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT:-1}-$1"
+          }
+
+          # Key of this handoff attempt: handoff number + run attempt. It names the marker
+          # files on the parent, so a re-run never sees the markers of an earlier attempt.
+          hk() {
+            echo "${HANDOFF_NUMBER}.a${GITHUB_RUN_ATTEMPT:-1}"
+          }
 
           HS_SSH_OPTS=(-p 22 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
                        -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+
+          # Prints the Tailscale IPv4 of the peer with the given hostname.
+          ts_find_peer() {
+            { tailscale status --json 2>/dev/null |
+                jq -r --arg host "$1" \
+                  '.Peer[]? | select((.HostName == $host) or (((.DNSName // "") | startswith($host + ".")))) | .TailscaleIPs[0] | select(. != null)' |
+                head -n1 | tr -d '[:space:]'; } || true
+          }
+
+          # wait_for_peer HOST [EXCLUDE_IP] [TRIES]  -> prints the IP
+          wait_for_peer() {
+            local host="$1" exclude="${2:-}" tries="${3:-720}" ip="" i
+            for ((i=1; i<=tries; i++)); do
+              ip=$(ts_find_peer "$host")
+              if [[ -n "$ip" && "$ip" != "$exclude" ]]; then
+                echo "$ip"
+                return 0
+              fi
+              echo "Waiting for $host... ($i/$tries)" >&2
+              sleep 5
+            done
+            echo "ERROR: $host did not show up on Tailscale." >&2
+            return 1
+          }
+
+          # Peer ROLE of ANOTHER run (the parent), whatever its run attempt is: the one
+          # with the highest attempt number wins, because nodes of older attempts may
+          # still be listed for a while.
+          ts_find_latest() {
+            { tailscale status --json 2>/dev/null |
+                jq -r --arg run "$1" --arg role "$2" '
+                  [ .Peer[]? | (.HostName // "") as $h
+                    | select($h | test("^gha-" + $run + "-a[0-9]+-" + $role + "$"))
+                    | {a: ($h | capture("-a(?<n>[0-9]+)-").n | tonumber), ip: .TailscaleIPs[0]}
+                  ] | max_by(.a) | .ip // empty' |
+                head -n1 | tr -d '[:space:]'; } || true
+          }
+
+          # wait_for_latest_peer RUN_ID ROLE [TRIES]  -> prints the IP
+          wait_for_latest_peer() {
+            local run="$1" role="$2" tries="${3:-120}" ip="" i
+            for ((i=1; i<=tries; i++)); do
+              ip=$(ts_find_latest "$run" "$role")
+              if [[ -n "$ip" ]]; then
+                echo "$ip"
+                return 0
+              fi
+              echo "Waiting for the $role runner of run $run... ($i/$tries)" >&2
+              sleep 5
+            done
+            echo "ERROR: the $role runner of run $run did not show up on Tailscale." >&2
+            return 1
+          }
+
+          # Handoff runners only: finds the parent runner and the old storage runners from
+          # the parent run id (their hostnames contain it) and exports
+          # PARENT_TS_IP, OLD_STORAGE_IP and OLD_STORAGE2_IP. The result is cached for the
+          # following steps of this job. Does nothing on the initial run.
+          resolve_parent() {
+            [[ -n "${PARENT_RUN_ID:-}" ]] || return 0
+            if [[ -z "${PARENT_TS_IP:-}" && -s /tmp/gha-parent.env ]]; then
+              source /tmp/gha-parent.env
+            fi
+            if [[ -z "${PARENT_TS_IP:-}" ]]; then
+              PARENT_TS_IP=$(wait_for_latest_peer "$PARENT_RUN_ID" main) || return 1
+              OLD_STORAGE_IP=$(wait_for_latest_peer "$PARENT_RUN_ID" storage) || return 1
+              OLD_STORAGE2_IP=""
+              if [[ "${USE_STORAGE2:-false}" == "true" ]]; then
+                OLD_STORAGE2_IP=$(wait_for_latest_peer "$PARENT_RUN_ID" storage2) || return 1
+              fi
+              printf 'PARENT_TS_IP=%s\nOLD_STORAGE_IP=%s\nOLD_STORAGE2_IP=%s\n' \
+                "$PARENT_TS_IP" "$OLD_STORAGE_IP" "$OLD_STORAGE2_IP" > /tmp/gha-parent.env
+            fi
+            export PARENT_TS_IP OLD_STORAGE_IP OLD_STORAGE2_IP
+            echo "Parent run $PARENT_RUN_ID: runner $PARENT_TS_IP, storage ${OLD_STORAGE_IP:-none}, storage2 ${OLD_STORAGE2_IP:-none}"
+          }
 
           # Logs what kind of NAT this runner sits behind (diagnostics only).
           ts_netcheck() {
@@ -1912,7 +2193,7 @@ jobs:
                 sleep 2
               done
               if [[ -n "${JOB_ROLE:-}" ]]; then
-                sudo tailscale set --hostname="gha-${GITHUB_RUN_ID}-${JOB_ROLE}" >&2 || true
+                sudo tailscale set --hostname="$(ts_host "$JOB_ROLE")" >&2 || true
               fi
               sleep 5
             fi
@@ -1957,14 +2238,18 @@ jobs:
           }
 
           parent_ssh() {
+            if [[ -z "${PARENT_TS_IP:-}" ]]; then
+              resolve_parent >&2 || return 1
+            fi
             sshpass -e ssh "${HS_SSH_OPTS[@]}" runner@"$PARENT_TS_IP" "$@"
           }
 
           # handoff_signal ROLE ready|fail|taken  -> creates a marker file on the parent
+          # (/tmp/handoff_<number>.a<attempt>.<role>.<state>)
           handoff_signal() {
             local i
             for i in {1..10}; do
-              if parent_ssh "touch /tmp/handoff_${HANDOFF_ID}.$1.$2"; then
+              if parent_ssh "touch /tmp/handoff_$(hk).$1.$2"; then
                 echo "Signalled parent: $1 $2"
                 return 0
               fi
@@ -1981,7 +2266,7 @@ jobs:
             local timeout="${1:-2700}" start
             start=$(date +%s)
             while (( $(date +%s) - start < timeout )); do
-              if parent_ssh "test -f /tmp/handoff_${HANDOFF_ID}.go" 2>/dev/null; then
+              if parent_ssh "test -f /tmp/handoff_$(hk).go" 2>/dev/null; then
                 echo "GO received from parent."
                 return 0
               fi
@@ -2017,8 +2302,12 @@ jobs:
               ts_path_info "$bad" >&2
               break
             done
-            if [[ -n "${HANDOFF_ID:-}" ]]; then
+            if [[ -n "${HANDOFF_NUMBER:-}" ]]; then
               handoff_signal "$role" fail || true
+            fi
+            # Optional hook (e.g. cancel the run so it can be re-run right away).
+            if [[ -n "${GATE_FAIL_HOOK:-}" ]]; then
+              "$GATE_FAIL_HOOK" || true
             fi
             exit 1
           }
@@ -2026,9 +2315,9 @@ jobs:
           # IPs of the NEW storage runners of this run (needs gha-lib.sh).
           # Prints one IP per line: STORAGE first, then STORAGE2 if enabled.
           builder_peers() {
-            wait_for_peer "gha-${GITHUB_RUN_ID}-storage" "${OLD_STORAGE_IP:-}" || return 1
+            wait_for_peer "$(ts_host storage)" || return 1
             if [[ "${USE_STORAGE2:-false}" == "true" ]]; then
-              wait_for_peer "gha-${GITHUB_RUN_ID}-storage2" "${OLD_STORAGE2_IP:-}" || return 1
+              wait_for_peer "$(ts_host storage2)" || return 1
             fi
           }
 
@@ -2047,33 +2336,70 @@ jobs:
             fi
             gate_or_die main "$PARENT_TS_IP" "${peers[@]}"
           }
+
+          # Initial runner: cancel this run so that it ends within seconds and can be
+          # re-run (Re-run all jobs) right away. A run cannot be re-run while it is
+          # still in progress. The storage runners stop when the run is cancelled.
+          cancel_own_run() {
+            echo "Cancelling this run so that it can be re-run right away." >&2
+            gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true
+          }
+
+          # Initial runner (needs gha-lib.sh): wait for the STORAGE (+ STORAGE2) runners
+          # of this run attempt and verify a direct path to each.
+          first_run_gate() {
+            local peers=() ip
+            ip=$(wait_for_peer "$(ts_host storage)") || exit 1
+            peers+=("$ip")
+            if [[ "${USE_STORAGE2:-false}" == "true" ]]; then
+              ip=$(wait_for_peer "$(ts_host storage2)") || exit 1
+              peers+=("$ip")
+            fi
+            GATE_FAIL_HOOK=cancel_own_run gate_or_die main "${peers[@]}"
+          }
           DIRECT_EOF
 
 
-      - name: Connect to Tailscale
-        uses: tailscale/github-action@v4
-        with:
-          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
-          version: latest
-
-
-      - name: Get Tailscale IP
-        id: tailscale_ip
+      - name: Check direct connectivity
         shell: bash
         run: |
           set -e
+          source /usr/local/bin/gha-direct.sh
 
-          sudo tailscale set --hostname="gha-${{ github.run_id }}-${JOB_ROLE}"
-
-          TS_IP=$(tailscale ip -4)
-
-          if [[ -z "$TS_IP" ]]; then
-            echo "ERROR: Could not determine Tailscale IPv4."
-            exit 1
+          if [[ -z "$PARENT_RUN_ID" ]]; then
+            echo "Initial STORAGE runner: nothing to check here (the main runner checks the path to it)."
+            exit 0
           fi
 
-          echo "Tailscale IPv4: $TS_IP"
-          echo "ip=$TS_IP" >> "$GITHUB_OUTPUT"
+          # Find the old STORAGE runner from the parent run id.
+          resolve_parent
+          OLD_IP="${OLD_STORAGE_IP:-}"
+
+          echo "Handoff STORAGE runner #$HANDOFF_NUMBER (run attempt $GITHUB_RUN_ATTEMPT): checking the path to the old STORAGE runner $OLD_IP"
+
+          # On failure this tells the parent, which cancels this run and re-runs it
+          # (gh run rerun) on fresh runners.
+          gate_or_die storage "$OLD_IP"
+
+
+      - name: Run cleanup
+        uses: justinthelaw/maximize-github-runner-space@main
+
+
+      - name: Run second cleanup
+        uses: rokibhasansagar/slimhub_actions@main
+
+
+      - name: Install handoff dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y \
+            nbd-client \
+            nbd-server \
+            openssh-server \
+            gh \
+            rsync \
+            sshpass
 
 
       - name: Authenticate GitHub CLI
@@ -2132,7 +2458,7 @@ jobs:
           echo "=========================================="
           echo "BACKGROUND SSH AND TUNNEL READY"
           echo "=========================================="
-          echo "Role: ${{ inputs.role }}"
+          echo "Role: $JOB_ROLE"
           echo "Cloudflare hostname: $TUNNEL_HOST"
           echo "=========================================="
 
@@ -2152,6 +2478,7 @@ jobs:
           sudo chmod 755 /storage/android-storage
 
           IMG=/storage/android-storage/storage.img
+          resolve_parent
           OLD_IP="${OLD_STORAGE_IP:-}"
 
           if [[ -n "$OLD_IP" ]]; then
@@ -2161,9 +2488,10 @@ jobs:
 
             echo "Old STORAGE runner: $OLD_IP"
 
-            # The copy only makes sense over a direct path (a relay gives ~1.5 MB/s
-            # and I/O errors). On failure this tells the parent, which cancels
-            # this run and dispatches a new one with fresh runners.
+            # Re-check right before the copy (the first check ran at the start of the
+            # job): the copy only makes sense over a direct path (a relay gives
+            # ~1.5 MB/s and I/O errors). On failure this tells the parent, which
+            # cancels this run and re-runs it (gh run rerun) on fresh runners.
             gate_or_die storage "$OLD_IP"
 
             handoff_signal storage ready
@@ -2324,33 +2652,152 @@ jobs:
 
     steps:
 
-      - name: Run cleanup
-        uses: justinthelaw/maximize-github-runner-space@main
+      # ------------------------------------------------------------------
+      # The direct-connection check comes FIRST (right after the timestamp), before
+      # the long cleanup / dependency steps, so an unlucky runner placement is
+      # detected within minutes. Tailscale, the hostname and the small helper
+      # scripts have to exist before anything can be checked, so they come first.
+      # ------------------------------------------------------------------
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          version: latest
 
 
-      - name: Run second cleanup
-        uses: rokibhasansagar/slimhub_actions@main
-
-
-      - name: Install handoff dependencies
-        if: inputs.role == 'main' || inputs.role == 'storage' || inputs.role == 'storage2'
+      - name: Get Tailscale IP
+        id: tailscale_ip
+        shell: bash
         run: |
-          sudo apt update
-          sudo apt install -y \
-            nbd-client \
-            nbd-server \
-            openssh-server \
-            gh \
-            rsync \
-            sshpass
+          set -e
+
+          sudo tailscale set --hostname="gha-${{ github.run_id }}-a${{ github.run_attempt }}-${JOB_ROLE}"
+
+          TS_IP=$(tailscale ip -4)
+
+          if [[ -z "$TS_IP" ]]; then
+            echo "ERROR: Could not determine Tailscale IPv4."
+            exit 1
+          fi
+
+          echo "Tailscale IPv4: $TS_IP"
+          echo "ip=$TS_IP" >> "$GITHUB_OUTPUT"
+
+
+      - name: Prepare direct-connection check
+        shell: bash
+        run: |
+          set -e
+
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq sshpass
 
           sudo tee /usr/local/bin/gha-direct.sh >/dev/null <<'DIRECT_EOF'
           # Helpers for direct-path (non-relay) Tailscale checks and for the
           # parent <-> child handoff handshake.
-          # Uses: REQUIRE_DIRECT HANDOFF_ID PARENT_TS_IP SSHPASS
+          # Uses: REQUIRE_DIRECT HANDOFF PARENT_RUN_ID SSHPASS GITHUB_RUN_ID GITHUB_RUN_ATTEMPT
+
+          # The "handoff" input is "<run id of the initial run> #<handoff number>" and empty
+          # for the initial run. These are derived from it:
+          #   HANDOFF_ORIGIN  run id of the initial run
+          #   HANDOFF_NUMBER  1 for the first handoff runner, 2 for the second, ... (empty = initial run)
+          HANDOFF_ORIGIN="${HANDOFF%% *}"
+          HANDOFF_NUMBER=""
+          if [[ "${HANDOFF:-}" == *"#"* ]]; then
+            HANDOFF_NUMBER="${HANDOFF##*#}"
+          fi
+
+          # Tailscale hostname of a runner of THIS run attempt. The attempt number is part
+          # of the name because re-running a run (gh run rerun) keeps the run id, and the
+          # nodes of the previous attempt may still be listed for a while.
+          ts_host() {
+            echo "gha-${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT:-1}-$1"
+          }
+
+          # Key of this handoff attempt: handoff number + run attempt. It names the marker
+          # files on the parent, so a re-run never sees the markers of an earlier attempt.
+          hk() {
+            echo "${HANDOFF_NUMBER}.a${GITHUB_RUN_ATTEMPT:-1}"
+          }
 
           HS_SSH_OPTS=(-p 22 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
                        -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+
+          # Prints the Tailscale IPv4 of the peer with the given hostname.
+          ts_find_peer() {
+            { tailscale status --json 2>/dev/null |
+                jq -r --arg host "$1" \
+                  '.Peer[]? | select((.HostName == $host) or (((.DNSName // "") | startswith($host + ".")))) | .TailscaleIPs[0] | select(. != null)' |
+                head -n1 | tr -d '[:space:]'; } || true
+          }
+
+          # wait_for_peer HOST [EXCLUDE_IP] [TRIES]  -> prints the IP
+          wait_for_peer() {
+            local host="$1" exclude="${2:-}" tries="${3:-720}" ip="" i
+            for ((i=1; i<=tries; i++)); do
+              ip=$(ts_find_peer "$host")
+              if [[ -n "$ip" && "$ip" != "$exclude" ]]; then
+                echo "$ip"
+                return 0
+              fi
+              echo "Waiting for $host... ($i/$tries)" >&2
+              sleep 5
+            done
+            echo "ERROR: $host did not show up on Tailscale." >&2
+            return 1
+          }
+
+          # Peer ROLE of ANOTHER run (the parent), whatever its run attempt is: the one
+          # with the highest attempt number wins, because nodes of older attempts may
+          # still be listed for a while.
+          ts_find_latest() {
+            { tailscale status --json 2>/dev/null |
+                jq -r --arg run "$1" --arg role "$2" '
+                  [ .Peer[]? | (.HostName // "") as $h
+                    | select($h | test("^gha-" + $run + "-a[0-9]+-" + $role + "$"))
+                    | {a: ($h | capture("-a(?<n>[0-9]+)-").n | tonumber), ip: .TailscaleIPs[0]}
+                  ] | max_by(.a) | .ip // empty' |
+                head -n1 | tr -d '[:space:]'; } || true
+          }
+
+          # wait_for_latest_peer RUN_ID ROLE [TRIES]  -> prints the IP
+          wait_for_latest_peer() {
+            local run="$1" role="$2" tries="${3:-120}" ip="" i
+            for ((i=1; i<=tries; i++)); do
+              ip=$(ts_find_latest "$run" "$role")
+              if [[ -n "$ip" ]]; then
+                echo "$ip"
+                return 0
+              fi
+              echo "Waiting for the $role runner of run $run... ($i/$tries)" >&2
+              sleep 5
+            done
+            echo "ERROR: the $role runner of run $run did not show up on Tailscale." >&2
+            return 1
+          }
+
+          # Handoff runners only: finds the parent runner and the old storage runners from
+          # the parent run id (their hostnames contain it) and exports
+          # PARENT_TS_IP, OLD_STORAGE_IP and OLD_STORAGE2_IP. The result is cached for the
+          # following steps of this job. Does nothing on the initial run.
+          resolve_parent() {
+            [[ -n "${PARENT_RUN_ID:-}" ]] || return 0
+            if [[ -z "${PARENT_TS_IP:-}" && -s /tmp/gha-parent.env ]]; then
+              source /tmp/gha-parent.env
+            fi
+            if [[ -z "${PARENT_TS_IP:-}" ]]; then
+              PARENT_TS_IP=$(wait_for_latest_peer "$PARENT_RUN_ID" main) || return 1
+              OLD_STORAGE_IP=$(wait_for_latest_peer "$PARENT_RUN_ID" storage) || return 1
+              OLD_STORAGE2_IP=""
+              if [[ "${USE_STORAGE2:-false}" == "true" ]]; then
+                OLD_STORAGE2_IP=$(wait_for_latest_peer "$PARENT_RUN_ID" storage2) || return 1
+              fi
+              printf 'PARENT_TS_IP=%s\nOLD_STORAGE_IP=%s\nOLD_STORAGE2_IP=%s\n' \
+                "$PARENT_TS_IP" "$OLD_STORAGE_IP" "$OLD_STORAGE2_IP" > /tmp/gha-parent.env
+            fi
+            export PARENT_TS_IP OLD_STORAGE_IP OLD_STORAGE2_IP
+            echo "Parent run $PARENT_RUN_ID: runner $PARENT_TS_IP, storage ${OLD_STORAGE_IP:-none}, storage2 ${OLD_STORAGE2_IP:-none}"
+          }
 
           # Logs what kind of NAT this runner sits behind (diagnostics only).
           ts_netcheck() {
@@ -2390,7 +2837,7 @@ jobs:
                 sleep 2
               done
               if [[ -n "${JOB_ROLE:-}" ]]; then
-                sudo tailscale set --hostname="gha-${GITHUB_RUN_ID}-${JOB_ROLE}" >&2 || true
+                sudo tailscale set --hostname="$(ts_host "$JOB_ROLE")" >&2 || true
               fi
               sleep 5
             fi
@@ -2435,14 +2882,18 @@ jobs:
           }
 
           parent_ssh() {
+            if [[ -z "${PARENT_TS_IP:-}" ]]; then
+              resolve_parent >&2 || return 1
+            fi
             sshpass -e ssh "${HS_SSH_OPTS[@]}" runner@"$PARENT_TS_IP" "$@"
           }
 
           # handoff_signal ROLE ready|fail|taken  -> creates a marker file on the parent
+          # (/tmp/handoff_<number>.a<attempt>.<role>.<state>)
           handoff_signal() {
             local i
             for i in {1..10}; do
-              if parent_ssh "touch /tmp/handoff_${HANDOFF_ID}.$1.$2"; then
+              if parent_ssh "touch /tmp/handoff_$(hk).$1.$2"; then
                 echo "Signalled parent: $1 $2"
                 return 0
               fi
@@ -2459,7 +2910,7 @@ jobs:
             local timeout="${1:-2700}" start
             start=$(date +%s)
             while (( $(date +%s) - start < timeout )); do
-              if parent_ssh "test -f /tmp/handoff_${HANDOFF_ID}.go" 2>/dev/null; then
+              if parent_ssh "test -f /tmp/handoff_$(hk).go" 2>/dev/null; then
                 echo "GO received from parent."
                 return 0
               fi
@@ -2495,8 +2946,12 @@ jobs:
               ts_path_info "$bad" >&2
               break
             done
-            if [[ -n "${HANDOFF_ID:-}" ]]; then
+            if [[ -n "${HANDOFF_NUMBER:-}" ]]; then
               handoff_signal "$role" fail || true
+            fi
+            # Optional hook (e.g. cancel the run so it can be re-run right away).
+            if [[ -n "${GATE_FAIL_HOOK:-}" ]]; then
+              "$GATE_FAIL_HOOK" || true
             fi
             exit 1
           }
@@ -2504,9 +2959,9 @@ jobs:
           # IPs of the NEW storage runners of this run (needs gha-lib.sh).
           # Prints one IP per line: STORAGE first, then STORAGE2 if enabled.
           builder_peers() {
-            wait_for_peer "gha-${GITHUB_RUN_ID}-storage" "${OLD_STORAGE_IP:-}" || return 1
+            wait_for_peer "$(ts_host storage)" || return 1
             if [[ "${USE_STORAGE2:-false}" == "true" ]]; then
-              wait_for_peer "gha-${GITHUB_RUN_ID}-storage2" "${OLD_STORAGE2_IP:-}" || return 1
+              wait_for_peer "$(ts_host storage2)" || return 1
             fi
           }
 
@@ -2525,33 +2980,70 @@ jobs:
             fi
             gate_or_die main "$PARENT_TS_IP" "${peers[@]}"
           }
+
+          # Initial runner: cancel this run so that it ends within seconds and can be
+          # re-run (Re-run all jobs) right away. A run cannot be re-run while it is
+          # still in progress. The storage runners stop when the run is cancelled.
+          cancel_own_run() {
+            echo "Cancelling this run so that it can be re-run right away." >&2
+            gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true
+          }
+
+          # Initial runner (needs gha-lib.sh): wait for the STORAGE (+ STORAGE2) runners
+          # of this run attempt and verify a direct path to each.
+          first_run_gate() {
+            local peers=() ip
+            ip=$(wait_for_peer "$(ts_host storage)") || exit 1
+            peers+=("$ip")
+            if [[ "${USE_STORAGE2:-false}" == "true" ]]; then
+              ip=$(wait_for_peer "$(ts_host storage2)") || exit 1
+              peers+=("$ip")
+            fi
+            GATE_FAIL_HOOK=cancel_own_run gate_or_die main "${peers[@]}"
+          }
           DIRECT_EOF
 
 
-      - name: Connect to Tailscale
-        uses: tailscale/github-action@v4
-        with:
-          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
-          version: latest
-
-
-      - name: Get Tailscale IP
-        id: tailscale_ip
+      - name: Check direct connectivity
         shell: bash
         run: |
           set -e
+          source /usr/local/bin/gha-direct.sh
 
-          sudo tailscale set --hostname="gha-${{ github.run_id }}-${JOB_ROLE}"
-
-          TS_IP=$(tailscale ip -4)
-
-          if [[ -z "$TS_IP" ]]; then
-            echo "ERROR: Could not determine Tailscale IPv4."
-            exit 1
+          if [[ -z "$PARENT_RUN_ID" ]]; then
+            echo "Initial STORAGE2 runner: nothing to check here (the main runner checks the path to it)."
+            exit 0
           fi
 
-          echo "Tailscale IPv4: $TS_IP"
-          echo "ip=$TS_IP" >> "$GITHUB_OUTPUT"
+          # Find the old STORAGE2 runner from the parent run id.
+          resolve_parent
+          OLD_IP="${OLD_STORAGE2_IP:-}"
+
+          echo "Handoff STORAGE2 runner #$HANDOFF_NUMBER (run attempt $GITHUB_RUN_ATTEMPT): checking the path to the old STORAGE2 runner $OLD_IP"
+
+          # On failure this tells the parent, which cancels this run and re-runs it
+          # (gh run rerun) on fresh runners.
+          gate_or_die storage2 "$OLD_IP"
+
+
+      - name: Run cleanup
+        uses: justinthelaw/maximize-github-runner-space@main
+
+
+      - name: Run second cleanup
+        uses: rokibhasansagar/slimhub_actions@main
+
+
+      - name: Install handoff dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y \
+            nbd-client \
+            nbd-server \
+            openssh-server \
+            gh \
+            rsync \
+            sshpass
 
 
       - name: Authenticate GitHub CLI
@@ -2610,7 +3102,7 @@ jobs:
           echo "=========================================="
           echo "BACKGROUND SSH AND TUNNEL READY"
           echo "=========================================="
-          echo "Role: ${{ inputs.role }}"
+          echo "Role: $JOB_ROLE"
           echo "Cloudflare hostname: $TUNNEL_HOST"
           echo "=========================================="
 
@@ -2630,6 +3122,7 @@ jobs:
           sudo chmod 755 /storage/android-storage2
 
           IMG=/storage/android-storage2/storage2.img
+          resolve_parent
           OLD_IP="${OLD_STORAGE2_IP:-}"
 
           if [[ -n "$OLD_IP" ]]; then
@@ -2639,9 +3132,10 @@ jobs:
 
             echo "Old STORAGE2 runner: $OLD_IP"
 
-            # The copy only makes sense over a direct path (a relay gives ~1.5 MB/s
-            # and I/O errors). On failure this tells the parent, which cancels
-            # this run and dispatches a new one with fresh runners.
+            # Re-check right before the copy (the first check ran at the start of the
+            # job): the copy only makes sense over a direct path (a relay gives
+            # ~1.5 MB/s and I/O errors). On failure this tells the parent, which
+            # cancels this run and re-runs it (gh run rerun) on fresh runners.
             gate_or_die storage2 "$OLD_IP"
 
             handoff_signal storage2 ready
