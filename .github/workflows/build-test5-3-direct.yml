@@ -2001,7 +2001,6 @@ jobs:
             --notes-file release_notes.md
 
   storage:
-    if: always()
     runs-on: ubuntu-24.04
     env:
       JOB_ROLE: storage
