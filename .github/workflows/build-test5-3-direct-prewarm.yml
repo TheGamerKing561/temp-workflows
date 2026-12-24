@@ -1239,7 +1239,6 @@ jobs:
 
 
       - name: Install repo tool
-        if: inputs.handoff == ''
         run: |
           mkdir -p ~/bin
           curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
