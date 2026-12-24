@@ -585,7 +585,7 @@ jobs:
           # Latency tuning for a volume that is partly made of NBD devices on other
           # runners (20-50 ms per request): a big readahead window keeps sequential
           # reads of large files (toolchains, jars, images) from running at one
-          # request per round trip, and dentries/inodes are kept longer.
+          # request per round trip.
           tune_volume() {
             local dm b
             dm=$(basename "$(readlink -f "$LV_DEV")")
@@ -594,7 +594,6 @@ jobs:
                 echo 8192 | sudo tee "/sys/block/$b/queue/read_ahead_kb" >/dev/null || true
               fi
             done
-            sudo sysctl -w vm.vfs_cache_pressure=50 >/dev/null || true
           }
 
           mount_volume() {
@@ -1852,6 +1851,9 @@ jobs:
 
             pass 1  stat() every file and directory (inode + directory blocks), out/ first
             pass 2  read the build definition files (*.bp, *.mk) that soong/kati parse
+            pass 3  read the big files directly in out/ and out/soong/ (ninja/siso manifests,
+                    logs and dependency databases) in parallel 8 MiB chunks, so the loading of
+                    these does not run at one network round trip per readahead window
 
           Usage: gha-prewarm.py ROOT      (PREWARM_THREADS, PREWARM_MAX_SECONDS to tune)
           """
@@ -1866,10 +1868,13 @@ jobs:
           MAX_SECONDS = int(os.environ.get("PREWARM_MAX_SECONDS", "2400"))
           READ_SUFFIXES = (".bp", ".mk")
           READ_MAX = 1 << 20
+          BIG_MIN = 1 << 20                                   # only files >= 1 MiB
+          BIG_CHUNK = 8 << 20
+          BIG_MAX = int(os.environ.get("PREWARM_BIG_MAX_GB", "6")) << 30   # total cap
           SKIP_TOP = {".repo"}          # bare git repos, not touched by the build start
 
           work = queue.LifoQueue()      # (0, dir) or (1, file); LIFO keeps it depth first
-          stats = {"dirs": 0, "files": 0, "reads": 0, "errors": 0}
+          stats = {"dirs": 0, "files": 0, "reads": 0, "big_mb": 0, "errors": 0}
           start = time.time()
 
 
@@ -1893,14 +1898,39 @@ jobs:
                                               work.put((1, e.path))
                                   except OSError:
                                       stats["errors"] += 1
-                      else:
+                      elif kind == 1:
                           with open(path, "rb", buffering=0) as f:
                               f.read(READ_MAX)
                           stats["reads"] += 1
+                      else:                                   # one chunk of a big file
+                          fpath, offset = path
+                          fd = os.open(fpath, os.O_RDONLY)
+                          try:
+                              n = len(os.pread(fd, BIG_CHUNK, offset))
+                          finally:
+                              os.close(fd)
+                          stats["big_mb"] += n >> 20
                   except OSError:
                       stats["errors"] += 1
                   finally:
                       work.task_done()
+
+
+          def big_files():
+              """Large regular files directly in out/ and out/soong/, up to BIG_MAX bytes."""
+              total = 0
+              for d in (os.path.join(ROOT, "out"), os.path.join(ROOT, "out", "soong")):
+                  try:
+                      with os.scandir(d) as it:
+                          for e in it:
+                              if not e.is_file(follow_symlinks=False):
+                                  continue
+                              size = e.stat(follow_symlinks=False).st_size
+                              if size >= BIG_MIN and total + size <= BIG_MAX:
+                                  total += size
+                                  yield e.path, size
+                  except OSError:
+                      pass
 
 
           def main():
@@ -1921,7 +1951,12 @@ jobs:
               if out_dir in tops:
                   work.put((0, out_dir))
 
-              print(f"[prewarm] {THREADS} threads on {ROOT}, at most {MAX_SECONDS}s", flush=True)
+              big = list(big_files())
+              for fpath, size in big:
+                  for off in range(0, size, BIG_CHUNK):
+                      work.put((2, (fpath, off)))
+              print(f"[prewarm] {THREADS} threads on {ROOT}, at most {MAX_SECONDS}s; "
+                    f"{len(big)} big files ({sum(s for _, s in big) >> 20} MiB) in out/", flush=True)
               last = 0.0
               while work.unfinished_tasks > 0:
                   time.sleep(1)
@@ -1933,9 +1968,10 @@ jobs:
                       last = now
                       print(f"[prewarm] {int(now - start):4d}s  dirs={stats['dirs']:,}  "
                             f"files={stats['files']:,}  read={stats['reads']:,}  "
-                            f"queued={work.unfinished_tasks:,}", flush=True)
+                            f"big={stats['big_mb']:,}MiB  queued={work.unfinished_tasks:,}", flush=True)
               print(f"[prewarm] done in {int(time.time() - start)}s: dirs={stats['dirs']:,} "
-                    f"files={stats['files']:,} read={stats['reads']:,} errors={stats['errors']:,}",
+                    f"files={stats['files']:,} read={stats['reads']:,} big={stats['big_mb']:,}MiB "
+                    f"errors={stats['errors']:,}",
                     flush=True)
               os._exit(0)
 
@@ -1943,6 +1979,145 @@ jobs:
           sys.exit(main())
           PREWARM_EOF
           sudo chmod +x /usr/local/bin/gha-prewarm.py
+
+          # One status line per minute (memory, pressure, swap, NBD/disk latency, the
+          # biggest processes) to see what a slow build is waiting for. It never
+          # touches the merged volume.
+          sudo tee /usr/local/bin/gha-monitor.py >/dev/null <<'MONITOR_EOF'
+          #!/usr/bin/env python3
+          """One compact status line per minute while the build runs, to find out what a slow
+          build is waiting for (memory? the network volume? swap?). It does not touch the
+          merged volume, so it never gets in the way of a handoff.
+
+            mem    available / page cache / reclaimable slab / anonymous memory / swap used
+            psi    share of the last 10 s in which tasks stalled on memory or I/O (some/full)
+            swap   pages swapped in/out per second
+            disk   reads/s, average read latency and utilisation of the NBD devices, the
+                   volume, and the local disk
+            D      number of processes blocked in uninterruptible (I/O) sleep
+            top    the processes using the most memory
+          """
+          import os
+          import subprocess
+          import sys
+          import time
+
+          INTERVAL = int(os.environ.get("MONITOR_INTERVAL", "60"))
+
+
+          def meminfo():
+              d = {}
+              with open("/proc/meminfo") as f:
+                  for line in f:
+                      k, v = line.split(":")
+                      d[k] = int(v.split()[0]) // 1024        # MiB
+              return d
+
+
+          def psi(name):
+              try:
+                  out = {}
+                  with open(f"/proc/pressure/{name}") as f:
+                      for line in f:
+                          kind, *rest = line.split()
+                          out[kind] = float(dict(x.split("=") for x in rest)["avg10"])
+                  return out.get("some", 0.0), out.get("full", 0.0)
+              except OSError:
+                  return None
+
+
+          def vmstat():
+              d = {}
+              with open("/proc/vmstat") as f:
+                  for line in f:
+                      k, v = line.split()
+                      d[k] = int(v)
+              return d
+
+
+          def diskstats(names):
+              out = {}
+              with open("/proc/diskstats") as f:
+                  for line in f:
+                      p = line.split()
+                      if p[2] in names:
+                          # reads completed, ms reading, ms doing I/O
+                          out[p[2]] = (int(p[3]), int(p[6]), int(p[12]))
+              return out
+
+
+          def devices():
+              names = {"nvme0n1", "sda"}
+              for n in os.listdir("/sys/block"):
+                  if n.startswith(("nbd", "dm-", "loop")):
+                      names.add(n)
+              return names
+
+
+          def top_procs():
+              try:
+                  out = subprocess.run(["ps", "-eo", "rss=,comm=", "--sort=-rss"],
+                                       capture_output=True, text=True, timeout=10).stdout
+                  res = []
+                  for line in out.splitlines()[:4]:
+                      rss, comm = line.split(None, 1)
+                      res.append(f"{comm.strip()} {int(rss)/1048576:.1f}G")
+                  return ", ".join(res)
+              except Exception:
+                  return "?"
+
+
+          def d_state():
+              try:
+                  out = subprocess.run(["ps", "-eo", "stat="], capture_output=True, text=True,
+                                       timeout=10).stdout
+                  return sum(1 for s in out.split() if s.startswith("D"))
+              except Exception:
+                  return -1
+
+
+          def main():
+              names = devices()
+              prev_d, prev_v, prev_t = diskstats(names), vmstat(), time.time()
+              print(f"[mon] every {INTERVAL}s; devices: {' '.join(sorted(n for n in names if n != 'sda'))}",
+                    flush=True)
+              while True:
+                  time.sleep(INTERVAL)
+                  now = time.time()
+                  dt = now - prev_t
+                  m, v, d = meminfo(), vmstat(), diskstats(names)
+                  anon = m.get("AnonPages", 0)
+                  swap_used = m.get("SwapTotal", 0) - m.get("SwapFree", 0)
+                  pm, pi = psi("memory"), psi("io")
+                  parts = [
+                      f"mem avail={m['MemAvailable']}M cache={m['Cached']}M slab={m.get('SReclaimable', 0)}M "
+                      f"anon={anon}M swap={swap_used}M",
+                      "psi mem={} io={}".format(
+                          "n/a" if pm is None else f"{pm[0]:.0f}/{pm[1]:.0f}",
+                          "n/a" if pi is None else f"{pi[0]:.0f}/{pi[1]:.0f}"),
+                      f"swap in/out={(v['pswpin'] - prev_v['pswpin']) / dt:.0f}/{(v['pswpout'] - prev_v['pswpout']) / dt:.0f}/s",
+                  ]
+                  disks = []
+                  for n in sorted(d):
+                      if n not in prev_d:
+                          continue
+                      r = d[n][0] - prev_d[n][0]
+                      ms = d[n][1] - prev_d[n][1]
+                      util = (d[n][2] - prev_d[n][2]) / (dt * 10)          # % of the interval
+                      if r > 0 or util >= 5:
+                          disks.append(f"{n} r/s={r / dt:.0f} await={ms / r if r else 0:.0f}ms util={util:.0f}%")
+                  parts.append("disk " + (" | ".join(disks) if disks else "idle"))
+                  parts.append(f"D={d_state()}")
+                  parts.append("top: " + top_procs())
+                  print(f"[mon {time.strftime('%H:%M:%S')}] " + "  ".join(parts), flush=True)
+                  prev_d, prev_v, prev_t = d, v, now
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          MONITOR_EOF
+          sudo chmod +x /usr/local/bin/gha-monitor.py
+          setsid python3 /usr/local/bin/gha-monitor.py &
 
           rm -f "$GITHUB_WORKSPACE/handoff_requested" /tmp/gha-handoff-fatal /tmp/gha-build.done
 
@@ -1970,13 +2145,11 @@ jobs:
               continue
             fi
 
-            # A handoff runner (or a restart after a failed handoff) starts with an
-            # empty page cache. ninja/soong would then crawl through the tree one
-            # network round trip at a time, so warm it with many parallel readers.
-            if [[ -n "$HANDOFF" || "${BUILD_ITER:-0}" -gt 0 ]]; then
-              setsid python3 /usr/local/bin/gha-prewarm.py "$ROM_DIR" &
-            fi
-            BUILD_ITER=$(( ${BUILD_ITER:-0} + 1 ))
+            # Every build start (initial run, handoff runner, or a restart after a
+            # failed handoff): a cold page cache would make ninja/soong crawl through
+            # the tree one network round trip at a time, so warm it with many
+            # parallel readers. On an already warm volume this finishes quickly.
+            setsid python3 /usr/local/bin/gha-prewarm.py "$ROM_DIR" &
 
             rm -f "$ROM_DIR/build.log" "$ROM_DIR/build.exit"
 
@@ -2013,6 +2186,7 @@ jobs:
 
           # Build ended on its own: the controller must not fire anymore.
           pkill -f /usr/local/bin/gha-prewarm.py || true
+          pkill -f /usr/local/bin/gha-monitor.py || true
           touch /tmp/gha-build.done
           kill -TERM -- "-$CTRL_PID" 2>/dev/null || true
           for i in {1..30}; do
